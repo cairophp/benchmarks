@@ -1617,6 +1617,66 @@ isolated mode by `perf` (`strstr` 1.67%, `dl_iterate_phdr` 0.29%), gone
 after #81. wrk on 16 alternating rounds stays inside the noise: isolated
 +1.8% ± 2.2, classic +3.1% ± 2.2.
 
+## 29. Laravel on one app for a thread: a new world for each request, after a warm boot
+
+[cairophp/laravel#4](https://github.com/cairophp/laravel/pull/4), on
+`Cairo\World::keep()` ([cairophp/cairo#138](https://github.com/cairophp/cairo/pull/138)).
+
+The runtime package boots one Laravel app for a PHP thread and runs each
+request in a world on it. How the app is reset between two requests had three
+options: a new world for each request and no resets, worlds that are used
+again with Octane's resets copied, and the same with Octane's own worker.
+
+**Root cause first.** A new world costs about 3 µs. A request in a new world
+was slower than Octane's worker in a reused one because it starts with the
+app as boot left it and so does Laravel's first-time work again: a model's
+boot (about 250 µs for a model with relations), the inflector behind its
+table name (130 µs), the first query on a new connection object (190 µs), the
+model's attribute caches (about 100 µs a query). Octane's own work for a
+request (its sandbox and listeners) costs 0.3 to 0.4 ms over the bare kernel.
+
+**The change.** The thread does that work once, before its requests and
+before the app's objects are kept, so every world starts with it done: the
+models of `app/Models`, the inflector and the default connection's object
+always, and whole requests to the paths an app names (`warm`), after which the
+container is put back to what it held.
+
+Cloud VM, PHP 8.6, native build of cairo main (e7c49ca), a Laravel 13 app,
+pools on, two alternating passes of two 6 s runs, medians of four.
+
+One thread with 64 requests at once, µs of the thread for a request:
+
+| | hello | Two queries | Queries and an HTTP call (20 ms) |
+|---|---|---|---|
+| Octane's worker in a world that is used again | 794 | 2,182 | 3,614 |
+| A new world, nothing warmed | 488 | 2,595 | 4,148 |
+| **A new world after the warm boot** | **483** | **1,928** | **3,089** |
+| The same with three warm paths | 462 | 1,622 | 3,076 |
+| The bound of any list of resets: a reused world, no reset at all | 369 | 1,642 | 3,356 |
+
+Four threads with 64 in flight each, requests a second (CPU µs a request):
+
+| | hello | Two queries | Queries and an HTTP call, 256 connections |
+|---|---|---|---|
+| Octane's worker in a world that is used again | 2,263 (878) | 798 (2,504) | 537 (3,689) |
+| **A new world after the warm boot** | **3,342 (598)** | **901 (2,208)** | 521 (3,800) |
+| The same with three warm paths | 3,573 (556) | 1,067 (1,872) | 504 (3,954) |
+| The bound: no reset at all | 4,728 (420) | 1,101 (1,804) | 550 (3,634) |
+
+The last column is inside the noise for all four (single runs from 476 to
+681). A single run varies by about 15% on this VM.
+
+**Isolation, measured beside it.** One request sets state in 28 places and a
+later one says what it finds: 5 with a new world (a function's static
+variable, a global, the time zone, an ini setting, `error_reporting()`: PHP's
+own state of a thread), 16 with Octane's resets. The suite of an app with 46
+packages gives 1,664 of 1,664 with each.
+
+**What cannot be given back.** The request's own work (its middleware, its
+controller, its response), and first-time work that no warm-up touched: with
+the warm boot alone a request with two queries is 17% above the bound, and
+with warm paths it is at the bound.
+
 ## Tried and not kept
 
 | Change | Result | Branch |
@@ -1655,6 +1715,7 @@ after #81. wrk on 16 alternating rounds stays inside the noise: isolated
 | Classic mode: `$_SERVER` and `$_COOKIE` built in C instead of PHP (step 26) | Built and identical on 11 edge cases, but 3,413 against 3,400 req/s: about 2 µs of a request | not kept |
 | Classic mode: a classic thread's fiber ends with its request instead of waiting for the next job (step 26) | -4.5%: the stack is unmapped either way when the PHP request ends; running on the thread's own stack is what removed it | not kept |
 | Cairo's own async driver on libpq (variant B, step 27) | Same speed class as #78, but a second driver to maintain (notify, COPY, large objects still to write), and its cancel path stalled the thread for 1 s | not kept |
+| Laravel on one app for a thread: worlds that are used again, with Octane's resets, instead of a new world for each request (step 29) | Slower once the thread warms its app before the requests (794 / 2,182 / 3,614 µs against 483 / 1,928 / 3,089), and a later request finds 16 of 28 kinds of state against 5 | not kept as the default |
 
 ## Where the time goes now
 

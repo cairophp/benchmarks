@@ -1824,6 +1824,115 @@ Hints, opening a streamed answer: 0.4 µs where they pay the hand-over now);
 operation is 0.1), which steps 19i and 19j looked at from the PHP thread's
 side only. Still open from step 30: 37, 41, 44.
 
+## 32. A Go operation from a fiber finds its goroutine awake
+
+[cairophp/cairo#148](https://github.com/cairophp/cairo/pull/148). Candidate
+46 of step 31's list; candidate 45 was looked at and is not built.
+
+**Root cause first.** A fiber that calls Go alone (`Go::call`, one call
+after the other) paid 43 to 48 µs for an operation of 0.1 µs. Time stamps
+at each stage of 20,000 such calls (cloud VM, 4 CPUs, the server on all
+four, p50) say where: the call is two wake-ups of threads, and nothing else
+in it is slow.
+
+| Stage of a lone call | µs |
+|---|---:|
+| The whole call | 45.6 |
+| The PHP thread wakes Go's thread: the system call itself, paid by the PHP thread | 9.2 |
+| The goroutine runs, counted from the hand-over's start | 26.7 |
+| The goroutine wakes the PHP thread: the system call itself, paid by the goroutine | 10.3 |
+| The PHP thread has the result, counted from the moment it was queued | 14.0 |
+
+The PHP thread watches its inbox for 6 µs before it sleeps (step 19j), and
+the result of a lone call never comes that soon, so the thread is always
+asleep when it comes. The same call with both sides awake is 2.9 µs: into
+Go 0.08, the hand-over 0.35, the fiber suspended and the loop reached 0.26,
+the goroutine has the operation 0.37 after it was left, the handler with
+the event's map and its encoding 0.53, the event queued 0.71, the loop has
+it 0.92 after, and decoding with the fiber's resume 0.64.
+
+**The change.** The goroutine that finished an operation does not sleep at
+once: for 20 µs it reads a slot of the thread, and `submit` leaves the next
+operation there and wakes nobody. A fiber that calls again within that time
+finds both sides awake. One goroutine of a thread watches at a time; none
+while four operations or more of the thread are under way; and a watch that
+caught nothing leaves the next one out, then two, up to 16.
+
+Wall time for each call of `cache.purge` from fibers that call in a loop,
+one PHP thread, µs, median of three rounds in which the two builds
+alternate and change places:
+
+| Fibers that call at once | main (c8a8bb8), 4 CPUs | #148, 4 CPUs | main, 2 CPUs | #148, 2 CPUs |
+|---:|---:|---:|---:|---:|
+| 1 | 51.1 | **2.7** | 44.9 | **3.5** |
+| 2 | 19.9 | **3.0** | 15.3 | **3.3** |
+| 4 | 6.0 | **2.9** | 4.5 | 3.5 |
+| 8 | 3.5 | 2.6 | 3.2 | 2.0 |
+| 16 | 2.9 | 2.6 | 2.1 | 2.5 |
+| 64 | 2.1 | 2.4 | 2.1 | 2.0 |
+
+The process's CPU for each call, same runs: 61.4 / 28.2 / 10.5 / 6.8 / 6.2 /
+5.4 µs to 5.1 / 6.9 / 6.3 / 5.7 / 5.8 / 6.0 on 4 CPUs, and 49.7 / 18.9 / 7.3
+/ 5.6 / 4.1 / 4.0 to 6.4 / 6.3 / 6.6 / 3.8 / 4.7 / 3.9 on 2. The runs of one
+build differ by a fifth at 8 and 16 fibers, so only the first three rows and
+the last one on 4 CPUs say something: 64 fibers cost a tenth more there in
+each of the three rounds (CPU too), which is the watcher taking operations
+one at a time at the edges of a stream that the woken goroutines take
+together.
+
+Real requests (one PHP thread, the server on two CPUs, wrk on a third,
+median of the same three rounds):
+
+| Request | Connections | main | #148 | |
+|---|---:|---:|---:|---|
+| Ten calls in a row | 1 | 1,524 req/s, p50 632 µs, 698 µs of CPU | 2,540 req/s, p50 346 µs, 457 µs of CPU | **+67%** |
+| Ten calls in a row | 16 | 15,038 | 15,515 | inside the noise |
+| One call | 1 | 5,579 | 5,430 | inside the noise |
+| One call | 16 | 35,632 | 34,258 | inside the noise (35,744 and 35,646 in six rounds more) |
+| Ten calls with 55 µs of PHP between them | 1 | 966 | 963 | the same |
+| Ten calls with 55 µs of PHP between them | 16 | 2,122 | 2,057 | the same requests, about 5% more CPU |
+| Hello (no call) | 1 and 16 | 7,904 and 47,954 | 8,288 and 48,529 | inside the noise |
+
+Of the ten calls in a row two still pay the wake-ups: the first, and the
+second, because the watch after the last call of the request before caught
+nothing and the next one is left out. The calls with PHP between them are
+the case with nothing to gain, since each comes later than the watch lasts:
+over 13 rounds of both builds they gave 2,129 and 2,131 requests a second
+and 632 and 663 µs of CPU a request, the watches that catch nothing.
+
+**What it does not change.** The first call after a pause pays both
+wake-ups (40 to 50 µs on this machine). Calls with more PHP between them
+than the watch lasts pay one or both, as before. An operation that waits (a
+query, a call to another server) takes far longer than any of this. And 2
+to 3 µs is what two threads cost that pass an operation and its result
+through each other's caches. All of it was measured on a cloud VM, where a
+wake-up of a thread goes through the hypervisor: a machine of one's own was
+not measured, and the gain there is expected to be smaller.
+
+**45, not built.** Step 31 named four operations that "never wait" and
+could be called on the thread (0.4 µs). Read one by one, none of them
+holds. Opening a streamed answer and Early Hints write to the client's
+connection, which can wait for a slow client for as long as the server's
+write timeout (60 s with none set), and both need the request's context,
+which a call on the thread does not have. `subscribe()` and `unsubscribe()`
+of a WebSocket take the lock of the topics, which a publication holds while
+it hands a message to every listener of a topic: with many thousands of
+listeners that can be milliseconds for which the PHP thread would stand
+(read from the code, not measured). They
+could try the lock and fall back to the operation when it is taken, as
+`send()` does with its queue, but a socket subscribes once in its life and
+after this step such a call costs about 3 µs when it follows another one.
+No other operation is left that never waits: `Cache::purge()` and the leak
+report are called on the thread already.
+
+**What this leaves**, as candidates: 47, the path with both sides awake
+itself (the result without a map that is encoded, the event's memory used
+again: 0.3 to 0.6 µs of the 2.9, estimated; step 31's version of it failed
+on the timing that this step removes, so it has to be measured again); 48,
+the PHP thread watching its inbox for 20 µs instead of 6, which is not worth
+building (a lone call 42 to 29 µs without the watch here, and step 25 showed
+what a longer look costs). Still open from step 30: 37, 41, 44.
+
 ## Tried and not kept
 
 | Change | Result | Branch |
@@ -1869,6 +1978,13 @@ side only. Still open from step 30: 37, 41, 44.
 | The event of a finished Go operation written key by key instead of as a map that is encoded (step 31) | 64 fibers: -12 to -18% for each call. 2 to 16 fibers: +20 to +50%, and a wait of 300 ns in its place took most of that back: the result came sooner than the other thread stays awake | not kept |
 | A task's context made without its constructor, from a blank one, its properties no longer `readonly` (step 31) | 30 to 40 ns of a task's 645, for a request's id that code could then write | not kept |
 | Operations of Go found by a number that PHP holds instead of by name (step 31) | Not built: once the name is not copied, the lookup is one hash of a short string in a call of 388 ns or more | – |
+| The watching goroutine handed its operation through its channel instead of a slot (step 32) | 0.6 µs more for a lone call: the channel's lock, which the watcher and the PHP thread fight over | a slot and one atomic flag |
+| The watch with no limit on the operations under way (step 32) | 64 fibers 8 to 24% slower, and a server with every CPU busy and ten calls a request 12 to 24% fewer requests: one goroutine took the operations one by one where the woken ones take a stream of them together | none while four or more are under way |
+| A goroutine watches only when the PHP thread had gone to sleep for the result before (step 32) | Two fibers 6.6 µs a call against 3.0 | not kept |
+| A watch of 5 µs instead of 20 (step 32) | A lone call 19.3 µs: a watch that just misses leaves both sides asleep | 20 µs |
+| After a catch the back-off is halved instead of begun again (step 32) | Ten calls in a row 2,155 req/s against 2,547 (main 1,556), for CPU on spaced calls that differed inside the noise (624 against 658 µs a request, main 663) | not kept |
+| The PHP thread watches its inbox for 20 or 80 µs instead of 6, with no watching goroutine (candidate 48, step 32) | A lone call 42 to 29 and 24 µs, where the watching goroutine gives 3; the CPU of the look is the thread's own | not built |
+| Operations that "never wait" called on the thread (candidate 45, step 32) | Not built: the four that were named can wait (a slow client's connection, the lock of the topics during a publication) | – |
 
 ## Where the time goes now
 

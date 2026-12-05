@@ -1677,6 +1677,67 @@ controller, its response), and first-time work that no warm-up touched: with
 the warm boot alone a request with two queries is 17% above the bound, and
 with warm paths it is at the bound.
 
+## 30. Channels park without `select()`, and `Context::current()` in C
+
+[cairophp/cairo#146](https://github.com/cairophp/cairo/pull/146). The
+candidates continue the numbered list, which ended at 34.
+
+**Root cause first.** On v0.13.0 a round trip between two fibers over two
+channels cost 1,637 ns (release binary, PHP 8.6, the JIT on). Split by
+experiment: four fiber switches 178 ns, the two parks and wakes in C 202 ns,
+`Waits::park()` and `Waiter::wake()` around them 388 ns, `Channel` and
+`select()` 830 ns, `foreach` 39 ns. So the C was near its floor and three
+quarters of the time was Cairo's own PHP: a `recv()` that had to wait called
+`select([$this])`, the function for several cases. `Context::current()` cost
+12 to 18 ns, of which the C function inside it is 3 to 6: the PHP call
+around it is the cost.
+
+**The changes**, one commit each, measured after each. Cloud VM (4 CPUs), a
+native build on PHP 8.6, the server on two CPUs with one PHP thread, the JIT
+on (Cairo's default), best of alternating runs, ns for a round trip with
+`recv()` on both sides:
+
+| | Round trip |
+|---|---:|
+| main (5bb79c4) | 1,826 |
+| 38. The kind of a parked wait is passed, where it defaulted to a class constant (PHP evaluates such a default again at every call) | 1,718 |
+| 35. A blocked `recv()`, `send()` or `foreach` parks on its channel, without `select()` | 1,198 |
+| 36. The waiter parks with one call into C (`Waiter::park()`), and is woken with one | 1,067 |
+| 39. `Context::current()` is a method written in C, which `Cairo\Context` inherits | 1,022 |
+
+main against the branch, five alternating runs, best of each:
+
+| Operation | main | #146 | |
+|---|---:|---:|---|
+| Channel round trip, `recv()` on both sides | 1,782 | 1,020 | **-43%** |
+| The same with `foreach` on one side | 1,861 | 1,109 | **-40%** |
+| A sender that waits for its receiver | 964 | 537 | **-44%** |
+| Round trip through `select()` with two cases | 2,130 | 1,916 | -10% |
+| `Context::current()` | 13 | 6 | **-54%** |
+| `Context::set()` with `get()` | 52 | 37 | **-29%** |
+| Channel with room, `Cairo\sleep(0)`, `async()` with `await()`, `withTimeout()` with `cancel()` | | | inside the noise |
+
+With the JIT off, as `apps/php.ini` has it (`coreops`, mean of three
+alternating runs): the round trip 3,093 to 1,632 ns (-47% ± 1.2),
+`Context::current()` 23.7 to 10.3 ns (-56% ± 2.0), `Context::set()` with
+`get()` 111 to 83 ns (-26% ± 0.8), every other operation inside the noise.
+
+**What cannot be given back here.** The two parks and wakes in C with the
+four fiber switches measure 412 ns on this build. Between that and 1,020 ns
+is the channel's own PHP, which `select()` shares (`pollRecv()`,
+`pollSend()`, the waiter's result): a test channel without those layers
+reached 770 ns, and only a channel written in C (candidate 37) would come
+near the floor. A request that uses no channel gains a few ns for each wait
+from `Context::current()`, which no load test shows.
+
+**Not built**, each waiting for a decision: 37 `Channel` in C (round trip to
+about 420 ns, a send and receive with room 37 to about 12 ns, estimated);
+40 a lighter context for a task (50 to 80 ns of `async()` with `await()`,
+estimated); 41 `async()` and `await()` in C (663 to about 350 ns,
+estimated); 42 `Go::callNow` without copies in Go (50 to 70 ns of 456,
+estimated); 43 operations found by number, not by name (about 30 ns a call,
+estimated); 44 quick functions with no cgo (456 ns to under 100, estimated).
+
 ## Tried and not kept
 
 | Change | Result | Branch |
@@ -1716,6 +1777,9 @@ with warm paths it is at the bound.
 | Classic mode: a classic thread's fiber ends with its request instead of waiting for the next job (step 26) | -4.5%: the stack is unmapped either way when the PHP request ends; running on the thread's own stack is what removed it | not kept |
 | Cairo's own async driver on libpq (variant B, step 27) | Same speed class as #78, but a second driver to maintain (notify, COPY, large objects still to write), and its cancel path stalled the thread for 1 s | not kept |
 | Laravel on one app for a thread: worlds that are used again, with Octane's resets, instead of a new world for each request (step 29) | Slower once the thread warms its app before the requests (794 / 2,182 / 3,614 µs against 483 / 1,928 / 3,089), and a later request finds 16 of 28 kinds of state against 5 | not kept as the default |
+| `Context::current()` as a C function under the same PHP method (step 30) | 12 ns against 13: the PHP call is the cost, not what it runs | a method in C on a parent class instead (6 ns) |
+| The park of a channel written into `recv()` and `send()` in place of one method (step 30) | 1,072 ns a round trip against 1,067 | one method |
+| A direct park without `try` and `finally`, and without the check that a scheduler runs (step 30) | 20 ns and 30 ns of a round trip | kept both: a waiter left behind is handed the next value, and a fiber that PHP destroys after its scheduler ended must get the error it got |
 
 ## Where the time goes now
 

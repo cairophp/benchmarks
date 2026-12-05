@@ -1738,6 +1738,92 @@ estimated); 42 `Go::callNow` without copies in Go (50 to 70 ns of 456,
 estimated); 43 operations found by number, not by name (about 30 ns a call,
 estimated); 44 quick functions with no cgo (456 ns to under 100, estimated).
 
+## 31. A task of `async()` without its closure, and Go operations in one table
+
+[cairophp/cairo#147](https://github.com/cairophp/cairo/pull/147). Candidates
+40, 42 and 43 of step 30's list.
+
+**Root cause first.** `async()` with `await()` for a task that never waits
+cost 750 to 800 ns on main: the idle fiber that takes the job and gives the
+thread back about 195 ns (C), the task's context made and ended 170 to 185
+ns, the closure that was made around the task 60 to 120 ns, `cairo_guard()`
+33 ns, `new Task()` 25 ns, and PHP calls between them for the rest. A call
+into Go on its thread (`Go::callNow`) cost 450 ns, with a copy of the
+operation's name, a copy of the arguments, and an answer built in Go memory
+and copied into C memory made for it. In a request only `Cache::purge()` and
+the leak report call that way; everything else goes from a fiber to a
+goroutine and back (`Go::call`), where the name was looked up in two tables
+and the arguments were copied twice.
+
+**The changes**, one commit each. Cloud VM (4 CPUs), a native build on PHP
+8.6, the server on two CPUs with one PHP thread, the JIT on (Cairo's
+default), best of five alternating runs, ns:
+
+| Operation | main (00bf2d6) | #147 | |
+|---|---:|---:|---|
+| `async()` with `await()`, a task that never waits | 747 | 645 | **-14%** |
+| 64 tasks started, then awaited, for each task | 756 | 668 | **-12%** |
+| `Go::callNow`, one tag to purge | 448 | 388 | **-13%** |
+| `Go::callNow` of an operation that does not exist | 1,641 | 1,454 | -11% |
+| `withTimeout()` with `cancel()`, `Context::current()`, `cairo_guard()` | | | inside the noise |
+
+With the JIT off: `async()` with `await()` 874 to 772 ns (-12%), 64 tasks 907
+to 819 ns a task (-10%), `Go::callNow` 512 to 420 ns (-18%).
+
+- **40.** The task is the job of its fiber itself (`Task::run()`), where a
+  closure bound the callable, the task and its context; and
+  `Context::finish()` looks whether anything was deferred or set before it
+  works. All of the gain in tasks is this.
+- **43.** Both kinds of operation are in one table, under a handler that
+  has the name, and the table is asked with PHP's own bytes: nothing copies
+  the name. Not by a number: what is left of the lookup is one hash of a
+  short string, and a number would need a table of names on the PHP side
+  for no time that can be measured.
+- **42.** A call on the thread gets its answer written into 256 bytes of
+  the caller's stack, and C memory of its own only for a longer one. A call
+  from a fiber copies its arguments once. The arguments are still copied
+  once on both ways: a handler may keep what it read of them.
+
+**A call from a fiber is not faster, and what it costs is not copies.**
+Process-wide, wall time for each call of `cache.purge` from fibers that call
+in a loop, median of four alternating runs (the runs of one build differ,
+at two fibers by half):
+
+| Fibers that call at once | main | 43 | #147 |
+|---:|---:|---:|---:|
+| 1 | 45.1 µs | 43.9 µs | 42.8 µs |
+| 2 | 14.4 µs | 11.4 µs | 13.9 µs |
+| 4 | 3.5 µs | 3.3 µs | 3.6 µs |
+| 8 | 2.1 µs | 2.1 µs | 2.4 µs |
+| 16 | 2.2 µs | 1.9 µs | 1.9 µs |
+| 64 | 1.8 µs | 1.7 µs | 1.9 µs |
+
+The same operation costs 0.4 µs on the thread. Between that and these
+numbers is the hand-over: the goroutine that is woken for the operation, and
+the PHP thread that is woken for the result when it has gone to sleep. Its
+cost depends on whether the thread on the other side is still awake, which
+is why it falls with every fiber that keeps both sides busy.
+
+**What that timing did to the third change.** The event that wakes the fiber
+was a map that Go encodes; written key by key it is two allocations and
+about 300 ns less. With it the branch measured 12 to 18% less time than
+main and 17 to 20% less CPU for each call from 64 fibers, and 20 to 50%
+more from 2 to 16 fibers (2 fibers: a steady 17 to 18 µs against 4 to 15 on
+main). The same build with 300 ns spent waiting before the result is sent
+came back to 11 to 16 µs, and Go's garbage collector made no difference in either direction
+(`GOGC` 25, 400 and 100000). So the result arriving 300 ns sooner is what
+costs: the next operation then finds the other side asleep more often. Not
+kept. Operations of real work (a query, a call to another server) take far
+longer than either, so they are in neither case; the test is the worst one
+for it, and it is the one that would show.
+
+**What this leaves**, as candidates: 45, operations that never wait called
+on the thread (`subscribe()` and `unsubscribe()` of a WebSocket, Early
+Hints, opening a streamed answer: 0.4 µs where they pay the hand-over now);
+46, the hand-over itself for an operation that is alone (43 µs, of which the
+operation is 0.1), which steps 19i and 19j looked at from the PHP thread's
+side only. Still open from step 30: 37, 41, 44.
+
 ## Tried and not kept
 
 | Change | Result | Branch |
@@ -1780,6 +1866,9 @@ estimated); 44 quick functions with no cgo (456 ns to under 100, estimated).
 | `Context::current()` as a C function under the same PHP method (step 30) | 12 ns against 13: the PHP call is the cost, not what it runs | a method in C on a parent class instead (6 ns) |
 | The park of a channel written into `recv()` and `send()` in place of one method (step 30) | 1,072 ns a round trip against 1,067 | one method |
 | A direct park without `try` and `finally`, and without the check that a scheduler runs (step 30) | 20 ns and 30 ns of a round trip | kept both: a waiter left behind is handed the next value, and a fiber that PHP destroys after its scheduler ended must get the error it got |
+| The event of a finished Go operation written key by key instead of as a map that is encoded (step 31) | 64 fibers: -12 to -18% for each call. 2 to 16 fibers: +20 to +50%, and a wait of 300 ns in its place took most of that back: the result came sooner than the other thread stays awake | not kept |
+| A task's context made without its constructor, from a blank one, its properties no longer `readonly` (step 31) | 30 to 40 ns of a task's 645, for a request's id that code could then write | not kept |
+| Operations of Go found by a number that PHP holds instead of by name (step 31) | Not built: once the name is not copied, the lookup is one hash of a short string in a call of 388 ns or more | – |
 
 ## Where the time goes now
 

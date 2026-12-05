@@ -74,7 +74,62 @@ server is pinned to two physical cores (CPUs 0,1,4,5), wrk/ghz to CPUs 2,3,6
 and the upstream to CPU 7; the databases are not pinned. Each case runs 3 s
 of warm-up, then 3 runs of 10 s; tables show the median.
 
-## Results (2026-11-17, Cairo with the perf-fixes branch)
+## Results (2026-12-05, Cairo v0.13.1)
+
+Requests per second, median of three 10-second runs, on a cloud VM (KVM,
+4 vCPUs of a Xeon at 2.3 GHz, 15 GB, kernel 6.18): the server on CPUs 0 and
+1, the load generator, the databases and the upstream on CPUs 2 and 3. This
+run is not the Docker suite of `run.sh`: every server ran on the host, from
+the same `apps/workload.php`, with ReactPHP, Amp, Node and Cairo's isolated
+mode beside the servers above, PHP 8.5 with opcache on and JIT off, and
+the workers and connections of [Setup](#setup). Cairo is the released static
+binary of v0.13.1. The numbers of one machine never stand beside those of
+another: the laptop's table is below.
+
+| Case | Cairo fibers | Cairo isolated | Swoole | ReactPHP | Amp | FrankenPHP | RoadRunner | nginx + FPM | Go | Node (Express) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| hello | 47,682 | 28,754 | 204,755 | 44,852 | 19,345 | 10,485 | 10,557 | 15,286 | 102,936 | 25,610 |
+| json | 48,235 | 31,156 | 160,044 | 40,612 | 19,028 | 12,523 | 12,252 | 15,027 | 86,878 | 26,182 |
+| cpu | 5,640 | 5,625 | 6,729 | 6,267 | 5,459 | 3,836 | 4,310 | 4,288 | 38,756 | 15,064 |
+| sleep | 12,313 | 1,973 | 12,247 | 12,055 | 11,886 | 1,970 | 1,944 | 1,944 | 12,153 | 11,503 |
+| curl | 11,307 | 1,901 | 11,218 | 7,785 | 3,378 | 1,897 | 1,851 | 1,862 | 11,628 | 10,314 |
+| pgsql | 24,289 | 18,230 | 16,290 | 11,748 | 7,943 | 5,244 | 6,365 | 6,080 | 34,557 | 17,344 |
+| pgsql-slow | 3,671 | 3,668 | 3,767 | 3,648 | 3,107 | 3,678 | 3,257 | 3,528 | 3,826 | 3,805 |
+| mysql | 29,775 | 18,788 | 45,227 | 13,903 | 5,186 | 7,954 | 7,628 | 7,865 | 21,385 | 14,055 |
+| mysql-slow | 3,844 | 3,834 | 3,870 | 3,703 | 3,413 | 3,778 | 3,673 | 3,582 | 3,856 | 3,829 |
+| grpc-unary | 21,425 | 18,825 | – | – | – | – | 14,124 | – | 27,020 | 21,386 |
+| grpc-stream-100 | 6,111 | 5,474 | – | – | – | – | – | – | 8,340 | 5,789 |
+| grpc-slow-20ms | 3,040 | 1,974 | – | – | – | – | – | – | 2,993 | 3,027 |
+| cpu-cached | 94,568 | 94,072 | – | – | – | – | – | 123,328 | – | – |
+| mysql-slow-cached | 111,001 | 116,674 | – | – | – | – | – | 119,107 | – | – |
+
+The Cairo fibers column is the median of all passes of v0.13.1 (two to six
+for a case), and every other server ran one pass. Two passes of one binary
+differ by up to a third here (MySQL point query: 22,786 to 32,199), so read
+a difference of less than that as none. The cached rows under nginx + FPM
+are nginx's FastCGI cache. Memory after the sleep case (PSS, MiB): Go 26,
+Swoole 40, Amp 43, ReactPHP 46, nginx + FPM 61, Cairo fibers 94, Cairo
+isolated 144, FrankenPHP 147, Node 565, RoadRunner 1,114.
+
+v0.13.1 against v0.13.0, both released binaries in alternating passes
+(v0.13.1 / v0.13.0, medians of six and five passes): hello 47,682 / 48,793,
+MySQL point query 29,775 / 30,280, gRPC unary 21,425 / 21,539, gRPC stream
+6,111 / 6,166. The release made the engine's own calls cheaper (steps 30 to
+33 of [IMPROVEMENTS.md](IMPROVEMENTS.md)), and these requests make few of
+them.
+
+- Requests that wait (sleep, curl, the gRPC call that sleeps): Cairo in
+  fiber mode, Swoole, ReactPHP, Go and Node hold hundreds of them on a
+  thread. A server with one request per worker, Cairo's isolated mode among
+  them, is capped at workers / latency (40 / 20 ms = 2,000 req/s).
+- PostgreSQL point query: Cairo leads the PHP servers. MySQL point query:
+  Swoole does 1.5 times Cairo with less CPU (165 of 200 against 193).
+- hello and json: Swoole's HTTP server is C inside the PHP process and is
+  ahead of plain Go. Cairo pays for Go's net/http and the hand-over to a
+  PHP thread, and stands beside ReactPHP.
+- The slow-query cases measure the 40 connections, not the server.
+
+## Results (2026-11-17, Cairo with the perf-fixes branch, the laptop of Setup)
 
 Requests per second, median of 3 runs, p99 latency in brackets. Cairo before
 the fixes (v0.1.0, other servers on 16 workers) is in `results-v0.1.0/`.
@@ -109,7 +164,7 @@ MySQL point query 7,131 → 15,659, `Cairo\Sql` PostgreSQL 9,023 → 16,621 and
 MySQL 6,854 → 15,938, gRPC unary 12,979 → 16,485, gRPC streaming 444 → 909
 streams/s.
 
-## Reading the numbers
+## Reading the numbers of 2026-11-17
 
 - Requests that wait (sleep, curl): Cairo and Swoole hold hundreds of them
   per thread. Servers with one request per worker are capped at
@@ -122,7 +177,8 @@ streams/s.
   server is C inside the PHP process. Cairo pays for Go's net/http (Go alone
   does 99k here) plus the handoff to a PHP thread.
 - Swoole is 1.6x Cairo on the MySQL point query: its mysqlnd hooks run in C in
-  its reactor, while each Cairo socket wait is a round trip through Go.
+  its reactor, while each Cairo socket wait was a round trip through Go then.
+  Since v0.5.0 a socket wait parks its fiber on the thread's own epoll.
 - CPU-bound work is the same everywhere: it is PHP's speed on two cores.
 
 ## Caveats

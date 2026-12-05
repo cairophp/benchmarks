@@ -1933,6 +1933,105 @@ the PHP thread watching its inbox for 20 µs instead of 6, which is not worth
 building (a lone call 42 to 29 µs without the watch here, and step 25 showed
 what a longer look costs). Still open from step 30: 37, 41, 44.
 
+## 33. A Go operation's result without a map, in a message the mailbox owns
+
+[cairophp/cairo#149](https://github.com/cairophp/cairo/pull/149). Candidate
+47 of step 32's list.
+
+**Root cause first.** With both sides awake, a call from a fiber was about 3
+µs (step 32). A profile of a fiber that calls alone (perf, the build of
+step 32 with the first change below) says what the two threads do in that
+time. The PHP thread works for about 1.05 µs of it: leaving the operation
+to Go 0.21 (the thread's fields, which the goroutine wrote last), freeing
+the event's message 0.13, taking it out of the inbox 0.08, and PHP's own
+suspend, decoding and resume for the rest. The goroutine works for about
+0.9 µs: allocating the event's message 0.14, queueing it 0.12, the
+handler's own reading of its arguments 0.09, and the cgo call. The rest of
+the time each watches for the other. Step 31 had measured the map of the
+event and its encoding at 0.3 µs more, two allocations. The calls that
+still pay a wake-up of a thread are 0.15% of them (about 2,000 futex calls
+a second at 330,000 calls a second), so the kernel is not in it.
+
+So two things on the path are memory that is made and thrown away for each
+call: the map and its encoding in Go, and the event's message in C, which
+the goroutine allocates and the PHP thread frees, the slowest way through
+an allocator.
+
+**The changes**, one commit each:
+
+- **a. No map.** The event is written key by key (`ioEvent`), in the bytes
+  that the map's encoding had, into memory that the goroutine keeps for its
+  next operation (4 KiB at most) and wipes once the thread has its copy.
+  Step 31 tried this and lost 20 to 50% at 2 to 16 fibers, because a result
+  that came 300 ns sooner found the other thread asleep more often. The
+  watching goroutine of step 32 took that away.
+- **b. The mailbox's own message.** Each mailbox has one message of its own
+  with room for a short event (224 bytes, as the result of most operations
+  is). A sender takes it with an atomic exchange when nobody has it, and
+  the thread wipes it and gives it back once it has read the event. Every
+  other event has the allocator's memory, as before.
+
+Wall time for each call of `cache.purge` from fibers that call in a loop,
+one PHP thread, µs, median of eight rounds in which the three builds
+alternate and change places (cloud VM, 4 CPUs, a native build on PHP 8.6):
+
+| Fibers that call at once | main (310929b), 4 CPUs | a | a + b | main, 2 CPUs | a | a + b |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3.00 | 2.36 | **1.93** | 3.67 | 3.59 | **2.62** |
+| 2 | 3.27 | 1.99 | **1.84** | 3.74 | 3.56 | **2.49** |
+| 4 | 2.71 | 1.98 | **1.93** | 3.28 | 2.19 | **2.07** |
+| 8 | 2.13 | 1.81 | **1.72** | 2.06 | 1.79 | **1.69** |
+| 16 | 2.03 | 1.78 | 1.81 | 1.69 | 1.91 | 1.66 |
+| 64 | 1.89 | 1.71 | **1.70** | 2.06 | 1.40 | 1.85 |
+
+The process's CPU for each call, main against a + b: 5.7 / 7.6 / 5.9 / 4.6
+/ 4.5 / 4.5 µs to 3.7 / 4.0 / 4.1 / 3.7 / 3.8 / 3.9 on 4 CPUs, and 6.7 /
+6.8 / 6.2 / 4.0 / 3.3 / 4.0 to 4.8 / 4.6 / 4.0 / 3.2 / 3.2 / 3.5 on 2. The
+runs of one build differ by a third this time, and the two last cells on 2
+CPUs are those runs: twelve more rounds of them gave 2.19 / 1.80 / 1.78 at
+16 fibers and 1.96 / 1.69 / 1.71 at 64. No count is slower than main, which
+is what step 31's version of the first change could not say.
+
+Real requests (one PHP thread, the server on two CPUs, wrk on a third),
+main against a + b:
+
+| Request | Connections | main | a + b | Rounds |
+|---|---:|---:|---:|---:|
+| Ten calls in a row | 1 | 2,627 req/s, 442 µs of CPU | 2,982 req/s, 392 µs of CPU | 8 |
+| Ten calls in a row | 16 | 17,298 req/s, 101 µs of CPU | 19,718 req/s, 87 µs of CPU | 8 |
+| One call | 16 | 35,083 | 34,632 | 10 |
+| Hello (no call) | 16 | 50,921 | 49,601 | 10 |
+| One call, hello | 1 | 6,196 and 9,510 | 5,751 and 9,385 | 3 |
+| Ten calls with 55 µs of PHP between them | 1 and 16 | 940 and 2,160 | 1,084 and 2,160 | 3 |
+
+The ten calls gain about a tenth, with ranges that overlap; everything else
+is inside the noise, as it has to be for 1 µs of a request. The first three
+rounds had hello, which calls nothing, 11% slower on the new build: ten
+rounds of it say that was the hour.
+
+**The second change and memory safety.** The first version of b kept the
+memory of whatever short event the thread had read last, and knew such a
+message by its kind and its length. That is an inference from fields that
+other code sets too: isolated mode allocates messages with no room at all,
+zeroed, which have the same kind and a length of zero. None of them reaches
+the place that reads events, but one that did would have been written past
+its end by the next sender. The version that is kept knows its one message
+by its address: static memory, which no block of the allocator's can be
+taken for, with the room declared beside it. Handing it to `free()` ends
+the process instead of corrupting the heap, and the one other place that an
+inbox's events come to, the end of a thread, takes it off its list first.
+It is wiped before the next sender has it. The whole end-to-end suite
+passes on an address-sanitizer build.
+
+**What this leaves.** What a call from a fiber costs now is each thread
+reading what the other wrote, and PHP's own part: the fiber suspended from
+PHP, an array made of the event, a table of waiting fibers in PHP, the
+resume. A candidate for that, 49: the wait for an operation parked in C, as
+a wait for a socket is, with no array for the event and no table in PHP;
+about 0.3 µs by the profile, not prototyped, and it touches cancellation,
+the waits of the thread's own stack and the probes. 48 stays not worth
+building. Still open from step 30: 37, 41, 44.
+
 ## Tried and not kept
 
 | Change | Result | Branch |
@@ -1985,6 +2084,7 @@ what a longer look costs). Still open from step 30: 37, 41, 44.
 | After a catch the back-off is halved instead of begun again (step 32) | Ten calls in a row 2,155 req/s against 2,547 (main 1,556), for CPU on spaced calls that differed inside the noise (624 against 658 µs a request, main 663) | not kept |
 | The PHP thread watches its inbox for 20 or 80 µs instead of 6, with no watching goroutine (candidate 48, step 32) | A lone call 42 to 29 and 24 µs, where the watching goroutine gives 3; the CPU of the look is the thread's own | not built |
 | Operations that "never wait" called on the thread (candidate 45, step 32) | Not built: the four that were named can wait (a slow client's connection, the lock of the topics during a publication) | – |
+| The memory of the last short event that a thread read, kept for the next one and known by the event's kind and length (first version of step 33's second change) | As fast as what was kept, and unsafe: a message that another allocator made with no room has the same kind and a length of zero, and would be written past its end | one static message for each mailbox, known by its address |
 
 ## Where the time goes now
 

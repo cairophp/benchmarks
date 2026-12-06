@@ -2101,6 +2101,102 @@ the other servers (187 to 200 req/s under Symfony) and a tenth behind the
 glibc binary (210 req/s on v0.13.1): musl's allocator and string functions,
 not a code path of PHP's. arm64 was not changed and not measured.
 
+## 35. The static binary on musl copies memory with a routine of its own
+
+[cairophp/cairo#157](https://github.com/cairophp/cairo/pull/157), not
+released yet.
+
+**Root cause first.** After step 34 the glibc binary still used less CPU a
+request than the musl one: on the mixed page of the Symfony app 3 to 21%
+less in four pairs of passes of v0.13.3, 12% in the mean, while one thread
+alone ran PHP's own benchmarks at the same speed in both. A profile of both
+binaries under the same load has the same time in SHA-256 (0.47 ms a
+request) and in the interpreter's loop (0.40 ms), and in memory copies
+0.11 to 0.14 ms on musl against 0.04 on glibc: a quarter of the gap. The
+musl binary copies with musl's C `memcpy()`, a loop of 16 bytes behind a
+chain of branches for what is left, where glibc picks a routine for the
+CPU at start. One `substr()` of 1 KiB takes 83 ns on musl against 49, of
+4 KiB 258 against 89, of 64 KiB 5.2 us against 1.9. `memset()` and libc's
+allocator measure the same in both: of what step 34 named for the rest
+(the allocator and string functions), the copy is the part that a
+measurement pins.
+
+**The change.** The static build on musl for x86-64 defines `memmove()`
+and `memcpy()` itself (`internal/sapi/memmove.c`), which a static link
+takes for every library in the binary. One routine on SSE2, which every
+x86-64 has, so nothing is chosen by CPU and the binary starts where it
+did: up to 128 bytes the first and the last bytes of each half are loaded
+and then stored, with no branch on the exact length; longer copies go 64
+bytes at a time; from 2048 bytes a CPU that reports a fast `rep movsb`
+uses it. The build fails if the routine calls anything or if the linker
+took libc's own. The glibc binaries and arm64 are as before.
+
+The ways compared, ns a copy of a random size in the range, one CPU
+(cloud VM):
+
+| Size | musl in the binary | musl's assembly | Compiler inline | FreeBSD | FreeBSD, ERMS | **The routine** | glibc |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 to 16 | 25.8 | 55.8 | 23.7 | 3.6 | 3.4 | **4.2** | 5.5 |
+| 16 to 64 | 30.5 | 54.6 | 35.1 | 4.9 | 4.8 | **5.2** | 5.1 |
+| 64 to 256 | 40.9 | 58.6 | 39.5 | 11.7 | 11.2 | **9.0** | 7.7 |
+| 256 to 1024 | 67.0 | 116.4 | 61.6 | 93.9 | 31.6 | **38.9** | 25.0 |
+| 1 to 4 KiB | 163 | 185 | 168 | 168 | 103 | **107** | 97 |
+| 4 to 16 KiB | 526 | 536 | 496 | 521 | 341 | **342** | 338 |
+| 1 MiB | 70,753 | 72,356 | 77,312 | 76,880 | 62,491 | **65,337** | 61,669 |
+
+musl's assembly and the compiler's inline copies are `rep movsq`, slower
+than the loop for the short copies PHP makes most. FreeBSD's routine is as
+fast for short copies and no faster elsewhere, and would be foreign
+assembly to carry. AVX2 or AVX-512 chosen at start, as glibc has it, is
+more code and a pointer call a copy for the last tenth of the long
+copies. The glibc binary as the default download is a product decision,
+and it used 88 MB more memory on the mixed page (264 MB against 176).
+
+A static musl binary is built only in CI, so the numbers below are of the
+released v0.13.3 binary with only the machine code of its `memcpy()` and
+`memmove()` replaced by the routine's (the same source, compiled by GCC
+13). The binary that the PR builds can be measured once it is released.
+
+One thread, opcache on, JIT off, PHP 8.5, the minimum of 6 runs, ms:
+
+| Loop | v0.13.3 musl | with the routine | v0.13.3 glibc |
+|---|---:|---:|---:|
+| 50,000 SHA-256 of short strings | 13.78 | **12.98** | 12.06 |
+| JSON encode and decode | 19.47 | **18.53** | 18.22 |
+| HTML built from strings | 6.12 | **5.03** | 4.72 |
+| Arrays | 9.21 | 9.12 | 9.66 |
+
+Real requests: the apps and options of step 34 (fiber mode, 4 threads, 64
+requests in flight each, the server on two CPUs, wrk on a third). The two
+binaries in alternating passes, 8 passes each for hello and cpu over two
+runs, 4 for db and mixed:
+
+| App | Route | req/s before | after | | CPU ms a request before | after | |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Symfony | hello | 9,260 | 9,579 | +3.4% | 0.214 | 0.206 | -3.7% |
+| Symfony | cpu | 104.8 | **116.4** | +11.1% | 19.12 | 17.19 | -10.1% |
+| Symfony | db | 1,897 | 1,936 | +2.0% | 1.03 | 0.98 | -5.0% |
+| Symfony | mixed | 552 | **567** | +2.7% | 3.54 | 3.42 | -3.3% |
+| Laravel | hello | 2,719 | 2,739 | +0.7% | 0.736 | 0.731 | -0.8% |
+| Laravel | cpu | 103.8 | **108.1** | +4.2% | 19.29 | 18.53 | -4.0% |
+| Laravel | db | 924 | 955 | +3.4% | 2.17 | 2.09 | -3.8% |
+| Laravel | mixed | 326 | **340** | +4.2% | 6.11 | 5.83 | -4.5% |
+
+Memory after the mixed page: 205 MB before and 201 MB after under
+Symfony, 296 MB and 296 MB under Laravel. hello is inside the noise: the
+two Symfony runs gave +11% and -4%. The cpu route's two runs gave +15%
+and +7% under Symfony, +2% and +6% under Laravel. The VM was a third
+slower that day than for the tables of step 34 (it had been restarted),
+so these rows compare the two binaries with each other and with nothing
+else.
+
+**What this leaves.** With the routine the musl binary is still behind the
+glibc one on the mixed page, by about three quarters of what it was.
+That rest is not one function: PHP's memory manager (+0.03 ms a request), its
+string functions (+0.05), the hash wrappers (+0.05), the kernel (+0.05)
+and Go (+0.02) in the profile, none of them pinned on a cause yet. arm64
+was not measured.
+
 ## Tried and not kept
 
 | Change | Result | Branch |

@@ -2032,6 +2032,75 @@ about 0.3 µs by the profile, not prototyped, and it touches cancellation,
 the waits of the thread's own stack and the probes. 48 stays not worth
 building. Still open from step 30: 37, 41, 44.
 
+## 34. The static binary on musl runs PHP's code for the CPU it is on
+
+[cairophp/cairo#152](https://github.com/cairophp/cairo/pull/152), released
+in v0.13.2.
+
+**Root cause first.** In the benchmark of v0.13.1 a Laravel route that
+computes 50,000 SHA-256 hashes did 74 req/s on the released static binary
+(musl), with 27 ms of CPU a request, against 146 to 170 on the other
+servers and 189 on a glibc build of Cairo; hello was level. A loop of
+hashes alone showed the same gap, so it was PHP and not the server. PHP's
+`configure` checks for the compiler's `ifunc` and `target` attributes "on
+all systems except ones without glibc": for a musl host it skips both.
+Without the `target` attribute PHP compiles none of the functions that it
+picks at run time by what the CPU has: SHA-256 with the SHA extensions,
+base64 with SSSE3 and AVX2, `crc32()`, `addslashes()` with SSE4.2 and their
+kin all run their plain versions. PHP on Alpine has the same limit; the
+glibc binaries (`-gnu`) and the `-trixie` images never had it. v0.13.0 was
+the same: not a regression.
+
+**The change.** `scripts/build-static.sh` defines
+`HAVE_FUNC_ATTRIBUTE_TARGET` for x86-64 on musl, after a test that the
+compiler has the attribute. PHP then picks each function when it starts,
+through function pointers, as its macOS and Windows builds do: no `ifunc`,
+which a static musl program cannot have, and no higher baseline for the
+binary, which still starts on any x86-64 CPU. The build fails if the code
+is missing from libphp. arm64 is as before. The two other ways were a
+build for a newer CPU baseline (`-march=x86-64-v2`, `-msha`: a binary that
+dies with SIGILL on a CPU without it) and the glibc binary as the default
+download (a product decision; it loads extensions but needs a glibc as
+new as Debian 12's).
+
+One loop on one CPU, opcache on, JIT off, the released binaries with
+PHP 8.5.13, ms, three runs each (cloud VM, 4 CPUs):
+
+| | v0.13.1 musl | v0.13.2 musl | v0.13.2 glibc |
+|---|---:|---:|---:|
+| SHA-256 of 50 MiB (50 times 1 MiB) | 143 to 149 | **31 to 36** | 31 to 32 |
+| 200,000 SHA-256 of short strings | 96 to 119 | **41 to 51** | 37 to 43 |
+| 200,000 MD5 of short strings | 30 to 37 | 30 to 40 | 26 to 28 |
+| A loop of 3,000,000 additions | 17 | 17 to 19 | 16 to 17 |
+
+A script that calls the functions with a code path for the CPU (hashes,
+base64, crc32, slashes, strings) prints the same on all three. The same
+switch on a PHP 8.6 built with musl-gcc: PHP's own tests of ext/hash, 121
+passed, none failed.
+
+Real requests: a Laravel 13 app through Octane's Cairo driver and a
+Symfony 7.4 app through its runtime, both in fiber mode with 4 threads and
+64 requests in flight each, the server on two CPUs, wrk on a third. The
+two releases in alternating passes, two passes each, req/s:
+
+| App | Release | hello | cpu | block | db | http | mixed |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Laravel | v0.13.1 | 3,420 | 77 | 2,425 | 1,181 | 1,033 | 370 |
+| Laravel | v0.13.2 | 3,411 | **174** | 2,463 | 1,261 | 1,060 | **476** |
+| Symfony | v0.13.1 | 13,896 | 77 | 3,874 | 2,908 | 2,123 | 557 |
+| Symfony | v0.13.2 | 14,480 | **182** | 3,828 | 2,763 | 1,966 | **796** |
+
+The cpu route is 50,000 hashes and the mixed page has 4,000 of them
+beside its waits. CPU for a request of the cpu route: 26.1 ms to 11.5 ms
+under Laravel, 26.1 ms to 11.0 ms under Symfony; of the mixed page: 5.35 to
+4.16 ms and 3.53 to 2.42 ms. The routes that only wait do not move beyond
+what two passes differ by.
+
+**What this leaves.** On the cpu route the musl binary is now level with
+the other servers (187 to 200 req/s under Symfony) and a tenth behind the
+glibc binary (210 req/s on v0.13.1): musl's allocator and string functions,
+not a code path of PHP's. arm64 was not changed and not measured.
+
 ## Tried and not kept
 
 | Change | Result | Branch |

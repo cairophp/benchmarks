@@ -2103,8 +2103,8 @@ not a code path of PHP's. arm64 was not changed and not measured.
 
 ## 35. The static binary on musl copies memory with a routine of its own
 
-[cairophp/cairo#157](https://github.com/cairophp/cairo/pull/157), not
-released yet.
+[cairophp/cairo#157](https://github.com/cairophp/cairo/pull/157), released
+in v0.13.4.
 
 **Root cause first.** After step 34 the glibc binary still used less CPU a
 request than the musl one: on the mixed page of the Symfony app 3 to 21%
@@ -2189,6 +2189,38 @@ and +7% under Symfony, +2% and +6% under Laravel. The VM was a third
 slower that day than for the tables of step 34 (it had been restarted),
 so these rows compare the two binaries with each other and with nothing
 else.
+
+**The released binary.** The numbers above were taken before the release,
+on v0.13.3 with the routine's code put in place of musl's. The binaries of
+v0.13.3 and v0.13.4 as released, the same apps and options, alternating
+passes, 4 passes each (the VM had been restarted once more: these rows
+compare the two releases with each other only):
+
+| App | Route | req/s v0.13.3 | v0.13.4 | | CPU ms a request v0.13.3 | v0.13.4 | |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Symfony | hello | 8,611 | 8,576 | -0.4% | 0.228 | 0.228 | -0.4% |
+| Symfony | cpu | 102 | **108** | +6.0% | 19.65 | 18.49 | -5.9% |
+| Symfony | db | 1,719 | 1,690 | -1.7% | 1.12 | 1.13 | +0.1% |
+| Symfony | mixed | 507 | **519** | +2.4% | 3.88 | 3.78 | -2.4% |
+| Laravel | hello | 2,403 | 2,357 | -1.9% | 0.835 | 0.853 | +2.2% |
+| Laravel | cpu | 96 | **100** | +3.5% | 21.08 | 20.09 | -4.7% |
+| Laravel | db | 873 | 865 | -0.8% | 2.31 | 2.31 | +0.3% |
+| Laravel | mixed | 290 | **300** | +3.5% | 6.92 | 6.66 | -3.8% |
+
+A second Symfony run of the mixed page alone, 4 passes each: 555 to 586
+req/s (+5.7%), 3.55 to 3.33 ms of CPU a request. One `substr()` of 1 KiB
+takes 44 ns in the released binary (82 in v0.13.3), of 4 KiB 75 ns (258),
+of 64 KiB 1.8 us (3.3): the same as the test build. The gain on the cpu
+route and the mixed page holds in the released binary; the 2 to 3% on the
+db route of the first measurement does not show, and hello is level.
+
+Memory after the mixed page, Laravel: 272 MB on v0.13.3 and 268 MB on
+v0.13.4. Symfony: 174 MB against 182 MB in the mean of ten passes each
+(short and long ones), with single passes from 157 to 192 MB on v0.13.3
+and from 172 to 198 MB on v0.13.4, and two long passes of v0.13.4 one
+after the other at 186 and 173 MB. The routine allocates nothing; a
+difference of 8 MB is inside what passes of one binary differ by, and
+these runs cannot say more than that.
 
 **What this leaves.** With the routine the musl binary is still behind the
 glibc one on the mixed page, by about three quarters of what it was.

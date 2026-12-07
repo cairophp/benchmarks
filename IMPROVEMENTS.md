@@ -2229,6 +2229,161 @@ string functions (+0.05), the hash wrappers (+0.05), the kernel (+0.05)
 and Go (+0.02) in the profile, none of them pinned on a cause yet. arm64
 was not measured.
 
+## 36. A quick native function is called in C, by a number, with a decoder made once
+
+[cairophp/cairo#165](https://github.com/cairophp/cairo/pull/165).
+
+**Root cause first.** A quick native function (`cairo.QuickFunc`, called
+with `Cairo\Native::call()`) runs on the PHP thread that calls it, so
+nothing waits and no thread is woken. A call of one that takes four floats
+and returns one was 739 to 777 ns all the same, and one that takes nothing
+and returns nothing 333 to 371. Entering Go from C and coming back, measured
+alone, is about 34 ns (Go 1.27, from a thread that C made and from one of
+Go's alike). So nine tenths of an empty call was the way around the
+function:
+
+- two methods in PHP (`Native::call()`, then `Go::callNow()`);
+- the name of the operation hashed again in Go at every call;
+- a copy of the arguments for Go (`C.GoBytes`), because a handler of an
+  operation may keep what it read;
+- an envelope around the result (`{result: ...}`), encoded in Go and
+  unpacked in PHP, and a result of more than 256 bytes allocated in C;
+- a decoder that asked `reflect` about the argument's type again at every
+  call, field by field, and memory allocated for the two values (two
+  allocations for four floats).
+
+**The changes**, one commit each:
+
+- **1. The call in C.** `Native::call()` is a method in C of a class that
+  `Cairo\Native` extends. It finds the name in a table that is made when the
+  module starts and only read afterwards (name to number), packs the
+  arguments into a buffer that the thread keeps, and calls Go once with the
+  number. Go reads the arguments where the thread packed them and appends
+  the result into 4096 bytes on the caller's stack. No envelope: a failure
+  is a flag, the kind, a zero byte and the message.
+- **2. A decoder made once for a type**, inside `wire.Unmarshal`, so every
+  Go operation has it, not only native functions. `reflect` and nothing
+  unsafe.
+- **3. A function's codec found once**: the decoder of its argument, the
+  encoder of its result, and a pool of the memory that the two values are
+  in during a call, which goes back zeroed.
+- **4. The hop for a function that waits.** A name that is no quick
+  function goes on from C to the method in PHP that was there before. The
+  class is the one the method was called on and the method is called as a
+  known function, where the first version looked the class up by its name.
+
+ns for each call, one PHP thread, `cairo php`, PHP 8.6.0, a native build on
+the cloud VM (4 CPUs), best of 9, the range of three runs in which the
+builds alternate:
+
+| Quick function | main (a688af4) | 1 | 1 + 2 | 1 + 2 + 3 |
+|---|---:|---:|---:|---:|
+| Nothing in, nothing out | 333 to 371 | **105 to 106** | 132 to 133 | 138 to 155 |
+| Four floats in, one out | 739 to 777 | 407 to 418 | 342 to 351 | **276 to 305** |
+| `geo.distance` (two points of two floats) | 857 to 863 | 533 to 562 | 424 to 452 | **364 to 385** |
+| An order (9 fields, 2 items) in and out | 3,384 to 3,552 | 2,188 to 2,292 | 1,980 to 2,088 | **1,767 to 1,812** |
+
+The empty call is 30 ns slower with the decoder and the pool than with the
+first change alone: a look into the table of decoders, and a frame taken
+from the pool and put back, for a struct with no fields. It is the one case
+they cost more than they save.
+
+In Go alone (`go test -bench`, ns):
+
+| | main | Now |
+|---|---:|---:|
+| `Unmarshal`, four floats in two structs | 131 to 148 | 75 to 88 |
+| `Unmarshal`, the order | 1,333 to 1,483 | 1,028 to 1,202 |
+| `Unmarshal`, two fields | 96 to 154 | 70 to 80 |
+| `Unmarshal`, one integer | 57 to 77 | 40 to 46 |
+| `Unmarshal`, a struct with no fields | 16 to 17 | 31 to 34 |
+| Decode, run and encode, four floats | 121 to 132, 2 allocations | 62 to 66, none |
+
+Real requests (4 PHP threads, 8 connections, the load tool on the same VM,
+runs of 5 to 6 s, the builds alternating):
+
+| Request | main | The branch |
+|---|---:|---:|
+| Hello (no call) | 24.9k to 34.0k req/s, median 31.6k | 25.3k to 34.1k, median 29.5k |
+| 10 calls of a quick function | 18.6k to 22.5k, median 20.7k | 19.9k to 26.6k, median 22.9k |
+| 100 calls | 7.2k to 8.2k | 12.4k to 14.0k |
+| 1,000 calls | 1.27k to 1.32k | 2.44k to 2.58k |
+
+Hello is inside the noise of this VM, as it has to be for a request that
+calls nothing. With 10 calls the branch was ahead in each of the seven
+rounds, by 7 to 28%. What a page
+gains is what it calls: a function called once a request is not seen in
+requests per second, and a loop of a hundred calls is.
+
+The suite's HTTP cases call no native function, and the decoder that
+changed reads only what PHP passes to a Go operation, which none of them
+makes (PDO, curl and `sleep()` wait on the thread's own loop). v0.14.0
+against the branch, requests per second, means of rounds in which the two
+take turns (4 PHP threads on two CPUs, wrk, runs of 5 s):
+
+| Case | v0.14.0 | The branch | Change | Standard error | Rounds |
+|---|---:|---:|---:|---:|---:|
+| hello | 54,279 | 54,242 | -0.1% | 4.2% | 8 |
+| json | 55,138 | 56,868 | +3.1% | 4.2% | 8 |
+| cpu | 5,921 | 5,907 | -0.2% | 1.3% | 8 |
+| cpu, cached | 96,036 | 97,436 | +1.5% | 3.7% | 8 |
+| sleep (20 ms) | 12,212 | 12,184 | -0.2% | 0.3% | 8 |
+| curl (20 ms upstream) | 11,627 | 11,607 | -0.2% | 0.6% | 8 |
+| PostgreSQL point query | 18,850 | 18,089 | -4.0% | 3.6% | 42 |
+| PostgreSQL 10 ms query | 3,571 | 3,595 | +0.7% | 0.8% | 8 |
+| MySQL point query | 33,543 | 32,917 | -1.9% | 2.0% | 42 |
+| MySQL 10 ms query | 3,853 | 3,844 | -0.2% | 0.2% | 8 |
+| MySQL slow query, cached | 117,900 | 115,531 | -2.0% | 2.2% | 42 |
+
+No case differs beyond its noise. The three with 42 rounds are the noisy
+ones on this VM, and a lesson in it again: after 24 rounds they stood at -4
+to -5%, with no code on their path changed (the cached case is answered by
+Go alone). A control then ran v0.14.0 against an identical copy of itself
+and the branch for 18 rounds: the copy differed from itself by ±3 to 4%, and
+the branch was ahead of both. 10,000 PostgreSQL queries in a row on one
+thread, six runs of each build: 69.9 µs a query on v0.14.0 and 69.6 on the
+branch, 28.4 and 27.9 µs of CPU.
+
+**A function that waits** (`cairo.Func`), alone on its thread in
+`cairo php`: with no arguments 724 to 793 ns on main and 794 to 821 now
+(835 to 935 before change 4). That is the hop from C back to PHP, which a
+quick function does not make. With the order as its argument and its result
+2,427 to 2,731 → 2,167 to 2,292: the decoder gains more than the hop costs.
+
+**Memory safety.** Three things here read or keep memory in a way that was
+a copy before:
+
+- The arguments are read in the thread's buffer. That holds only because
+  the decoder copies every string and every list of bytes it gives out, so
+  a function that keeps its argument keeps nothing of the buffer. A test
+  overwrites the buffer after the call for a field of each kind and
+  compares what was kept.
+- The kept buffer. Packing an object runs PHP code (`jsonSerialize()`),
+  which can call a native function again or suspend its fiber for another
+  that does. The prototype wrote the nested call's arguments over the outer
+  ones. A call now takes the buffer out of the thread's slot while it uses
+  it, and one that finds none packs into its own. It is the request's
+  memory: freed when the request shuts down, forgotten when it ends, and
+  not kept past 64 KiB.
+- The pooled values. They go back zeroed and are dropped after a panic, so
+  a call starts with zero values and finds nothing of the one before, which
+  may have been another request's.
+
+The result cannot pass its room (Go appends into a slice with the room's
+capacity, and a longer result is C memory that is freed on every path). The
+new decoder was held against main's on 21 types, 8.8 million inputs and 7.3
+million fuzz executions, with no difference, and the native and handler
+tests pass on an address-sanitizer build in every mode.
+
+**What this leaves.** Of a call with four floats, about 85 ns is PHP's
+array packed and unpacked in C, 34 ns the way into Go and back, 62 to 66 ns
+Go's decode, the function and the encode; the rest was not taken apart.
+A prototype of a PHP function
+of its own for each native function, with typed arguments in 8-byte slots
+and nothing packed, measured 65 ns for the same call: not built, it is an
+API to decide first. A function that waits keeps the cost of its hand-over
+(step 33), and `cairo.Call`, where Go calls PHP, was not looked at.
+
 ## Tried and not kept
 
 | Change | Result | Branch |
@@ -2282,6 +2437,9 @@ was not measured.
 | The PHP thread watches its inbox for 20 or 80 µs instead of 6, with no watching goroutine (candidate 48, step 32) | A lone call 42 to 29 and 24 µs, where the watching goroutine gives 3; the CPU of the look is the thread's own | not built |
 | Operations that "never wait" called on the thread (candidate 45, step 32) | Not built: the four that were named can wait (a slow client's connection, the lock of the topics during a publication) | – |
 | The memory of the last short event that a thread read, kept for the next one and known by the event's kind and length (first version of step 33's second change) | As fast as what was kept, and unsafe: a message that another allocator made with no room has the same kind and a length of zero, and would be written past its end | one static message for each mailbox, known by its address |
+| Offsets with `unsafe` in the decoder of a native function's argument instead of `reflect` (step 36) | 61 ns against 62 to 66 for decode, run and encode of four floats: nothing to gain for the risk | `reflect` |
+| The strings of a call's arguments sharing one copy of them instead of a copy each (step 36) | 766 ns against 720 for an order of 9 fields, for 5 allocations instead of 12 | not kept |
+| The decoder's reader kept in a pool so that a pointer to it can be passed on (step 36) | 25 ns more for an empty call | the reader passed by value, the decoder returns its place |
 
 ## Where the time goes now
 

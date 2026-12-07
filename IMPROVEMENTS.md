@@ -2470,6 +2470,113 @@ failure longer than the room on the stack comes whole in C memory that is
 freed on every path, and the description of a function is checked when it
 is registered.
 
+## 38. A native function in Rust, called from C with no Go on the way
+
+[cairophp/cairo#167](https://github.com/cairophp/cairo/pull/167).
+
+**Root cause first.** Step 37 left a quick Go function with numbers at 115
+ns, and said that about 34 ns of every quick call is the way into Go and
+back (cgo), and that the rest of the numbers' path is `reflect` and a pool.
+A function in Rust is machine code with C's calling convention: C can call
+it as it calls a C function, so a quick function in Rust needs no Go at
+all, and serde's derived code reads the argument's fields with no
+reflection.
+
+**The changes:**
+
+- **1. Called from C.** A Rust library hands Cairo a record for each
+  function, and the C that calls a quick Go function through cgo calls a
+  quick Rust function by its pointer, on the PHP thread. The answer is
+  written into room on the caller's stack, or into C memory when it is
+  longer.
+- **2. Numbers alone.** As in step 37 the values cross in 8 bytes each;
+  the crate reads them with a serde deserializer over those slots, with
+  no packed bytes in between.
+- **3. A function that waits** is unchanged in its way: an operation on a
+  goroutine, which calls the Rust function through cgo and keeps that
+  thread for the call's length (64 at a time).
+- **4. The room of a call made from Go comes from a pool.** It was a
+  kilobyte made for each call, which is garbage that Go's collector then
+  scans: one call at a time of a function that waits was 1,713 to 1,750 ns
+  before and is 1,264 to 1,336 with the pool.
+
+The same function written in Go and in Rust, in one binary. ns for each
+call, one PHP thread, `cairo php`, PHP 8.6.0, a native build on the cloud
+VM (4 CPUs), best of 9, the range of three runs:
+
+| Call | Go, `Native::call()` | Rust, `Native::call()` | Go, its own function | Rust, its own function |
+|---|---:|---:|---:|---:|
+| Nothing in, nothing out | 149 to 156 | 45 to 48 | 120 to 124 | **40 to 41** |
+| Four floats in, a struct of one float out | 283 to 296 | 194 to 203 | 304 to 312 | **190 to 197** |
+| Four floats in, a float out (numbers alone) | 233 to 244 | 152 to 159 | 112 to 115 | **54 to 56** |
+| Two ints in, an int out (numbers alone) | not measured | not measured | 90 to 99 | **32 to 33** |
+| A distance (two points of two floats) | 405 to 418 | 268 to 279 | 345 to 366 | **232 to 244** |
+| An order (9 fields, 2 lines) in and out | 2,110 to 2,318 | 1,491 to 1,522 | 2,186 to 2,239 | 1,549 to 1,669 |
+
+PHP's own `hypot()` is 11 to 12 ns in the same loop, and the empty loop 2.
+
+Real requests (4 PHP threads, wrk with 32 connections on the same VM, 5
+rounds of 4 s in which the routes take turns, the median and the range),
+each call as its own PHP function:
+
+| Request | Go | Rust |
+|---|---:|---:|
+| Hello (no call) | 84,800 (74,500 to 94,000) | the same route |
+| 10 calls with four floats | 79,300 (78,100 to 86,600) | 80,800 (77,700 to 93,000) |
+| 100 calls with four floats | 64,600 (54,600 to 68,200) | 71,100 (59,100 to 85,000) |
+| 10 calls of the distance | 74,000 (67,200 to 87,500) | 72,700 (63,700 to 90,800) |
+| 100 calls of the distance | 38,500 (36,700 to 40,600) | **48,600** (41,400 to 50,600) |
+| 10 calls with the order | 47,200 (38,900 to 49,100) | 55,700 (46,800 to 61,800) |
+| 100 calls with the order | 10,700 (9,800 to 12,200) | **15,400** (15,200 to 16,200) |
+
+A function that may wait and returns at once (it takes a value and gives
+it back), through `Native::call()`, in a script of `cairo php`. ns for each
+call, best of 7, the range of three runs:
+
+| Call | Go | Rust |
+|---|---:|---:|
+| The same value on the PHP thread (quick; two runs) | 170 to 179 | 214 to 220 |
+| One call at a time | 764 to 853 | 1,264 to 1,336 |
+| From 8 fibers at once | 1,660 to 2,146 | 2,294 to 3,518 |
+| From 64 fibers at once | 1,638 to 2,161 | 2,101 to 3,065 |
+
+**A function that waits costs more in Rust**, about half a microsecond a
+call, and so does a quick one whose argument has no type of its own (the
+first row: `serde_json::Value` against Go's `any`, 40 ns more). A profile of the lone call says where: the call through cgo with the
+function itself (about 220 ns), telling the function when its context ends
+(`context.AfterFunc` and its stop, about 170 ns), and the place among the
+64 calls that may run (about 50 ns). Go's function runs on the goroutine
+that has the operation anyway, with the context it was given.
+
+**Not built.** A cheaper way to tell a function of its context's end
+(asking Go from C only when the function asks): it would save about 170 ns
+of a call that is made to wait for something that takes microseconds to
+milliseconds, and every `done()` would cross into Go.
+
+**What it shows.** A call of a quick function in Rust costs a third to a
+half of the same function in Go where only numbers cross, and about two
+thirds to three quarters where an array crosses. The difference was not
+taken apart: a quick call in Rust has no way into Go and back (about 34 ns
+in step 36), no frame from a pool and no `reflect`, and what stays is the
+values that cross. In requests it shows where a page makes many calls that
+carry arrays: 100 calls with the order, 44% more requests, and 100 calls
+of the distance, 26% more. With 10 calls a request the two are inside the
+noise of this VM. With 100 calls on numbers alone the medians differ by
+10%, which is what 60 ns a call would give in a request of about 50 µs,
+but the ranges overlap, so it is not claimed.
+
+**Not measured.** The same on arm64 and on musl, and a Rust function
+against a PHP function that does the same work.
+
+**Memory safety.** The crate's `unsafe` is where it meets C and nowhere
+else (the boundary's types, the entry points, the context's two
+questions): what reads and writes values has none. The new C was reviewed
+and run under the address sanitizer in every mode. A call is answered
+once and the first answer counts, a function that gave none fails as
+`internal`, a library can register only while it is loaded, every length
+that crosses is checked on the side that reads it, and a panic is caught
+in the crate and fails its own call.
+
 ## Tried and not kept
 
 | Change | Result | Branch |

@@ -2315,6 +2315,35 @@ rounds, by 7 to 28%. What a page
 gains is what it calls: a function called once a request is not seen in
 requests per second, and a loop of a hundred calls is.
 
+The suite's HTTP cases call no native function, and the decoder that
+changed reads only what PHP passes to a Go operation, which none of them
+makes (PDO, curl and `sleep()` wait on the thread's own loop). v0.14.0
+against the branch, requests per second, means of rounds in which the two
+take turns (4 PHP threads on two CPUs, wrk, runs of 5 s):
+
+| Case | v0.14.0 | The branch | Change | Standard error | Rounds |
+|---|---:|---:|---:|---:|---:|
+| hello | 54,279 | 54,242 | -0.1% | 4.2% | 8 |
+| json | 55,138 | 56,868 | +3.1% | 4.2% | 8 |
+| cpu | 5,921 | 5,907 | -0.2% | 1.3% | 8 |
+| cpu, cached | 96,036 | 97,436 | +1.5% | 3.7% | 8 |
+| sleep (20 ms) | 12,212 | 12,184 | -0.2% | 0.3% | 8 |
+| curl (20 ms upstream) | 11,627 | 11,607 | -0.2% | 0.6% | 8 |
+| PostgreSQL point query | 18,850 | 18,089 | -4.0% | 3.6% | 42 |
+| PostgreSQL 10 ms query | 3,571 | 3,595 | +0.7% | 0.8% | 8 |
+| MySQL point query | 33,543 | 32,917 | -1.9% | 2.0% | 42 |
+| MySQL 10 ms query | 3,853 | 3,844 | -0.2% | 0.2% | 8 |
+| MySQL slow query, cached | 117,900 | 115,531 | -2.0% | 2.2% | 42 |
+
+No case differs beyond its noise. The three with 42 rounds are the noisy
+ones on this VM, and a lesson in it again: after 24 rounds they stood at -4
+to -5%, with no code on their path changed (the cached case is answered by
+Go alone). A control then ran v0.14.0 against an identical copy of itself
+and the branch for 18 rounds: the copy differed from itself by ±3 to 4%, and
+the branch was ahead of both. 10,000 PostgreSQL queries in a row on one
+thread, six runs of each build: 69.9 µs a query on v0.14.0 and 69.6 on the
+branch, 28.4 and 27.9 µs of CPU.
+
 **A function that waits** (`cairo.Func`), alone on its thread in
 `cairo php`: with no arguments 724 to 793 ns on main and 794 to 821 now
 (835 to 935 before change 4). That is the hop from C back to PHP, which a

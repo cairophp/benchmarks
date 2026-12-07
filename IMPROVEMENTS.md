@@ -2384,6 +2384,92 @@ and nothing packed, measured 65 ns for the same call: not built, it is an
 API to decide first. A function that waits keeps the cost of its hand-over
 (step 33), and `cairo.Call`, where Go calls PHP, was not looked at.
 
+## 37. A native function is a PHP function of its own, and numbers cross unpacked
+
+[cairophp/cairo#166](https://github.com/cairophp/cairo/pull/166).
+
+**Root cause first.** After step 36 a call of a quick function with four
+floats was about 220 to 290 ns, and step 36 said where it goes: about 85 ns
+is a PHP array that is built, packed in C and unpacked in Go, 34 ns the way
+into Go and back, and the lookup of the name. A PHP function for each
+native function takes its arguments as arguments, so the array is not
+needed, the name is not looked up, and PHP's own argument checks replace
+the decoder's for the outer level.
+
+**The changes:**
+
+- **1. The functions.** At module startup C makes a PHP function for each
+  registered function (`geo.distance` is `Native\Geo\distance()`), with
+  the fields of the Go argument as its parameters. A call reads each
+  argument by PHP's rules and packs the map that `Native::call()` would
+  have sent, straight from the arguments, with no PHP array in between.
+- **2. Numbers alone.** A quick function whose parameters (8 at most) and
+  result are all numbers and bools gets them as 8 bytes each: nothing is
+  packed, nothing decoded, and the result is 8 bytes back. In Go the
+  values are set into the fields of a frame from a pool, with `reflect`
+  and nothing unsafe.
+- **3. The result is checked against its declared type** in C, because
+  PHP's compiler trusts it. That is a comparison for each call that is
+  packed.
+
+ns for each call, one PHP thread, `cairo php`, PHP 8.6.0, a native build on
+the cloud VM (4 CPUs), best of 9, the range of three runs, the final build:
+
+| Call | `Native::call()` | Its own function |
+|---|---:|---:|
+| Nothing in, nothing out | 151 to 153 | **122 to 126** |
+| Four floats in, a struct of one float out | 284 to 294 | 269 to 281 |
+| Four floats in, a float out (numbers alone) | 218 to 224 | **115 to 118** |
+| Two ints in, an int out (numbers alone) | not measured | 94 to 96 |
+| `geo.distance` (two points of two floats) | 413 to 425 | **368 to 370** |
+| An order (9 fields, 2 lines) in and out, the array built for each call | 2,119 to 2,215 | 1,991 to 2,077 |
+| The same order, the array built once before the loop | 1,960 to 2,188 | 2,084 to 2,231 |
+
+PHP's own `hypot()` is 11 to 12 ns in the same loop, and the empty loop 2.
+
+Real requests (4 PHP threads, wrk with 32 connections on the same VM, 5
+rounds of 4 s in which the routes take turns, the median and the range):
+
+| Request | `Native::call()` | Its own function |
+|---|---:|---:|
+| Hello (no call) | 77,000 (68,000 to 79,800) | the same route |
+| 10 calls with four floats | 69,900 (59,000 to 81,100) | 69,300 (65,100 to 82,600) |
+| 100 calls with four floats | 47,100 (42,300 to 49,800) | **62,700** (52,900 to 67,300) |
+| 10 calls of `geo.distance` | 67,800 (65,800 to 73,000) | 68,100 (62,600 to 81,000) |
+| 100 calls of `geo.distance` | 38,700 (35,200 to 40,100) | 39,100 (35,700 to 40,800) |
+| 10 calls with the order | 44,400 (40,300 to 49,700) | 48,400 (39,100 to 50,700) |
+| 100 calls with the order | 10,300 (9,400 to 10,700) | 10,600 (8,800 to 10,700) |
+
+**What it shows.** One case gains in requests per second: a page that
+makes a hundred calls with numbers, a third more. With 10 calls a request
+the difference is inside the noise of this VM, whatever the arguments are.
+A call that carries arrays (the two points, the order) saves the outer
+array and the lookup, 45 ns of 415 for the points, and nothing that can be
+measured for the order: its time is the values that cross.
+
+**What did not hold.** Step 36 ended with a prototype of this at 65 ns for
+four floats. That prototype called one Go function of a fixed signature.
+The real path serves any struct of numbers: the values are set into the
+argument's fields with `reflect`, the frame comes from a pool and goes back
+zeroed so that a call finds nothing of the one before, and the call can
+fail with a kind and a message. It measures 115 to 118 ns, of which about 34 is
+the way into Go and back (step 36); the rest was not taken apart.
+
+**Not built.** Setting the fields through their offsets with `unsafe`
+instead of `reflect`: an estimate of about 10 ns of the 115, not measured, and left out,
+because the rule here is standard facilities unless a measurement says
+the gain is worth it. Generated code for each function (no `reflect` at
+all) would need a build step for every app.
+
+**Memory safety.** The new C was reviewed and run under the address
+sanitizer in every mode. What the review changed: a result is held to its
+declared type (PHP does not check an internal function's result, and its
+JIT compiles by the declared type), a parameter is packed one level down
+so that a value is refused at the depth `Native::call()` refuses it, a
+failure longer than the room on the stack comes whole in C memory that is
+freed on every path, and the description of a function is checked when it
+is registered.
+
 ## Tried and not kept
 
 | Change | Result | Branch |

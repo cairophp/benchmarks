@@ -2577,6 +2577,166 @@ once and the first answer counts, a function that gave none fails as
 that crosses is checked on the side that reads it, and a panic is caught
 in the crate and fails its own call.
 
+## 39. Offload threads run `server.php` at their first job
+
+[cairophp/cairo#176](https://github.com/cairophp/cairo/pull/176).
+
+**Root cause first.** Every thread ran `server.php` when the server started,
+the offload threads too, and where nobody names a number of them there is
+one for each CPU. For a framework `server.php` is the boot of the app, so a
+Laravel app on four CPUs booted nine times (four request threads, four
+offload threads, the declaration) and kept nine apps in memory, of which an
+app that never calls `offload()` uses five.
+
+**The change.** Where no number of offload threads is named, an offload
+thread runs `server.php` when its first job arrives. An app that names a
+number gets its threads booted at start, as before.
+
+Cloud VM, 4 vCPUs, PHP 8.6, a Laravel 13.45 app in fiber mode:
+
+| | before | after |
+|---|---:|---:|
+| Boots of the app at start | 9 | 5 |
+| Anonymous memory of the process (`Pss_Anon`) | 53.3 MB | 45.1 MB |
+| The first `offload()` job of a thread | | +25 ms, once |
+
+**What cannot be given back.** The boot itself: a thread that does run a
+job pays it then instead of at start, and an app that wants no first job to
+wait names its number of offload threads.
+
+## 40. Laravel's SQLite connection comes from the thread's pool
+
+[cairophp/laravel#16](https://github.com/cairophp/laravel/pull/16).
+
+**Root cause first.** On a page that reads 20 Eloquent models from SQLite
+and returns them as JSON, fiber mode needed a third more CPU than isolated
+mode through Octane (12.95 M cycles a request against 9.67 M on the laptop),
+on a page with no wait where the two should be near.
+Not the new world of each request (about 90 µs): SQLite was the one driver
+whose connections did not come from the thread's pools, and a world starts
+with the app's SQLite connection as boot left it, disconnected. So every
+request opened the file again: a new PDO, Laravel's pragmas, SQLite's read
+of the schema, and the close at the world's end, 203 µs for the connection
+and its first query. Counted: 190 opens of the file in 200 requests. Octane's
+worker keeps its one connection open.
+
+**The change.** SQLite has a pooled connection class like the other
+drivers. Before the next request has a connection, the pool sets what
+Laravel's connector sets on a new one (0.5 µs for one pragma, 1.7 µs for
+three), so a request that turned its foreign keys off leaves them off for
+nobody. An in-memory database stays unpooled. The pool of a file has a
+limit of its own (1024 for a thread) and not `--pool-max`: a request keeps
+its SQLite connection until it ends, and with a server's limit the tasks of
+requests that each held one waited for each other.
+
+Cloud VM, 4 vCPUs, Laravel 13.45, Cairo 0.15.2 (PHP 8.6), four threads with
+8 requests in flight each, production settings, array sessions,
+`ab -k -c 32 -n 10000` after a warm-up, the pool off and on in turn, medians
+of five rounds. CPU is the server process's for a request:
+
+| | pool off | pool on | |
+|---|---:|---:|---:|
+| 20 models from SQLite as JSON, CPU a request | 4,489 µs | 3,511 µs | −22% (rounds −21 to −24%) |
+| The same, requests a second | 832 | 1,091 | +31% |
+| The welcome page (no query), CPU a request | 1,688 µs | 1,614 µs | inside the spread of its rounds |
+
+Three more rounds on the final commit, at a slower hour of the same VM:
+4,748 and 3,866 µs (−19%, rounds −12 to −24%).
+
+The i7-8565U laptop, the final commit, five rounds with the variants in
+rotation, in CPU cycles for a request because that machine's clock moves
+between runs, medians (min to max):
+
+| 20 models from SQLite as JSON | cycles a request | requests a second |
+|---|---:|---:|
+| pool off | 12.95 M (12.81 to 14.12) | 929 |
+| pool on | 9.60 M (9.52 to 9.73) | 1,271 |
+| pool on, a config that sets four pragmas | 9.73 M (9.55 to 9.78) | 1,267 |
+| isolated mode through Octane | 9.67 M (9.61 to 9.84) | 1,277 |
+
+−26% with the pool (rounds −24 to −32%), level with isolated mode, and
+setting four pragmas again instead of one is inside the spread. The welcome
+page there: 5.99 M without the pool, 5.96 M with it.
+
+**What cannot be given back.** The query, the 20 models and their JSON,
+which are Laravel's and the same in every mode. A request that touches no
+database gains nothing.
+
+## 41. A pool defers a fiber's release once, and its wait ends with the request
+
+[cairophp/cairo#178](https://github.com/cairophp/cairo/pull/178).
+
+**Root cause first.** Found while measuring what it costs to end a pool's
+wait at its request's deadline (below). A fiber's connection goes back when
+the fiber ends, which `Cairo\Pool::get()` has the fiber's context do with a
+deferred closure, once: it asked the `WeakMap` of held connections whether
+the context was known. `WeakMap::offsetExists()` is false for a value of
+null, which is what `put()` leaves, so every `get()` after a `put()` deferred
+another closure, kept until the fiber ended. A request of cairophp/laravel
+takes and gives back for each statement under `--pool=statement`, and for
+each Redis command.
+
+**The change.** The contexts that release are a `WeakMap` of their own.
+
+Cloud VM, 4 vCPUs, PHP 8.6, native builds of cairo main (5d894c2) and the
+branch. Two fibers pass a pool's one connection back and forth, so each
+turn is a `get()` that waits and a `put()` that wakes; 20,000 turns each,
+medians of 9 runs, three rounds with the builds in rotation:
+
+| | main | the wait under its context | and the release deferred once |
+|---|---:|---:|---:|
+| ns a turn, round 1 | 599 | 789 | 335 |
+| round 2 | 806 | 653 | 312 |
+| round 3 | 836 | 683 | 207 |
+| fastest run of the three rounds | 486 | 453 | 190 |
+| kept until the fibers end, 40,000 turns | 16.6 MB | 16.6 MB | 138 KB |
+
+400,000 turns ran into `memory_limit` on main.
+
+**The wait, measured beside it.** The same pull request has every wait of a
+pool park on the thread under its fiber's context, where a wait with no
+`acquireTimeout` was a bare `Fiber::suspend()` that only a returned
+connection ended: a request that kept a connection while its task waited
+for one never ended, and a thread full of such requests served nothing more
+(a Laravel app with MariaDB, 8 requests in flight that each run two tasks
+that query: all 504 at the deadline, and no answer to a plain page two
+minutes later; with the change, the 504s, and the next page 0.6 s later).
+The middle column is that change alone: inside the spread of the rounds.
+
+**What cannot be given back.** The wait and the wake themselves, two
+switches of fibers a turn.
+
+**On real pages.** The same VM, Laravel 13.45 on cairophp/laravel with
+MariaDB 10.11 on the same machine, fiber mode, 4 threads with 8 requests in
+flight each, `ab -k -c 32`. Before: cairo main with a pool of 8, which was
+the default (`in_flight`). After: the branch with
+[cairophp/laravel#17](https://github.com/cairophp/laravel/pull/17), whose
+default is a pool of 16 (twice `in_flight`).
+
+A page that queries, runs two tasks that query (`Concurrency::run()`) and
+waits 20 ms, 45 s of load:
+
+| | before | after |
+|---|---|---|
+| load from a cold start, run 1 | 223 req/s, 24 answers 504 | 1,078 req/s, none |
+| load from a cold start, run 2 | 119 req/s, 28 answers 504 | 1,102 req/s, none |
+| a warm server | 962 req/s, none, p99 50 ms | 1,063 req/s, none, p99 45 ms |
+| 8 connections | 312 req/s | 313 req/s |
+| the branch with a pool of 8, cold | | 354 req/s, 27 answers 504 |
+
+Before, a thread whose eight requests each had their connection before any
+of their tasks had one stalled and never served again: a burst does that
+(a cold start under load), and a warm server under even load went through
+45 s without one. With the branch alone such a thread stalls until the
+deadline of its requests and serves again; with the larger pool it does not
+stall. MariaDB had 53 connections open after a run, against 28.
+
+A page of 20 statements under `--pool=statement`, CPU of the server for a
+request, three rounds with the builds in turn: 3,096, 2,858 and 2,957 µs
+before, 2,919, 2,924 and 2,783 after. Nothing to measure: 20 closures are
+8 µs. One request of 50,000 statements (an import, a report): 40 MB kept
+until the request ends before, under 1 MB after, in 6.9 s either way.
+
 ## Tried and not kept
 
 | Change | Result | Branch |

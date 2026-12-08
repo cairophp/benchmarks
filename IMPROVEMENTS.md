@@ -2706,6 +2706,37 @@ The middle column is that change alone: inside the spread of the rounds.
 **What cannot be given back.** The wait and the wake themselves, two
 switches of fibers a turn.
 
+**On real pages.** The same VM, Laravel 13.45 on cairophp/laravel with
+MariaDB 10.11 on the same machine, fiber mode, 4 threads with 8 requests in
+flight each, `ab -k -c 32`. Before: cairo main with a pool of 8, which was
+the default (`in_flight`). After: the branch with
+[cairophp/laravel#17](https://github.com/cairophp/laravel/pull/17), whose
+default is a pool of 16 (twice `in_flight`).
+
+A page that queries, runs two tasks that query (`Concurrency::run()`) and
+waits 20 ms, 45 s of load:
+
+| | before | after |
+|---|---|---|
+| load from a cold start, run 1 | 223 req/s, 24 answers 504 | 1,078 req/s, none |
+| load from a cold start, run 2 | 119 req/s, 28 answers 504 | 1,102 req/s, none |
+| a warm server | 962 req/s, none, p99 50 ms | 1,063 req/s, none, p99 45 ms |
+| 8 connections | 312 req/s | 313 req/s |
+| the branch with a pool of 8, cold | | 354 req/s, 27 answers 504 |
+
+Before, a thread whose eight requests each had their connection before any
+of their tasks had one stalled and never served again: a burst does that
+(a cold start under load), and a warm server under even load went through
+45 s without one. With the branch alone such a thread stalls until the
+deadline of its requests and serves again; with the larger pool it does not
+stall. MariaDB had 53 connections open after a run, against 28.
+
+A page of 20 statements under `--pool=statement`, CPU of the server for a
+request, three rounds with the builds in turn: 3,096, 2,858 and 2,957 µs
+before, 2,919, 2,924 and 2,783 after. Nothing to measure: 20 closures are
+8 µs. One request of 50,000 statements (an import, a report): 40 MB kept
+until the request ends before, under 1 MB after, in 6.9 s either way.
+
 ## Tried and not kept
 
 | Change | Result | Branch |

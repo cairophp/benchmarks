@@ -2610,7 +2610,7 @@ wait names its number of offload threads.
 
 **Root cause first.** On a page that reads 20 Eloquent models from SQLite
 and returns them as JSON, fiber mode needed a third more CPU than isolated
-mode through Octane (13.23 M cycles a request against 9.86 M on the laptop),
+mode through Octane (12.95 M cycles a request against 9.67 M on the laptop),
 on a page with no wait where the two should be near.
 Not the new world of each request (about 90 µs): SQLite was the one driver
 whose connections did not come from the thread's pools, and a world starts
@@ -2643,10 +2643,20 @@ of five rounds. CPU is the server process's for a request:
 Three more rounds on the final commit, at a slower hour of the same VM:
 4,748 and 3,866 µs (−19%, rounds −12 to −24%).
 
-The i7-8565U laptop, the first version of the change (without the pragmas
-set again), in CPU cycles for a request because that machine's clock moves
-between runs: 13.23 M without the pool and 9.81 M with it (−26%), 904 and
-1,280 requests a second. Isolated mode through Octane: 9.86 M.
+The i7-8565U laptop, the final commit, five rounds with the variants in
+rotation, in CPU cycles for a request because that machine's clock moves
+between runs, medians (min to max):
+
+| 20 models from SQLite as JSON | cycles a request | requests a second |
+|---|---:|---:|
+| pool off | 12.95 M (12.81 to 14.12) | 929 |
+| pool on | 9.60 M (9.52 to 9.73) | 1,271 |
+| pool on, a config that sets four pragmas | 9.73 M (9.55 to 9.78) | 1,267 |
+| isolated mode through Octane | 9.67 M (9.61 to 9.84) | 1,277 |
+
+−26% with the pool (rounds −24 to −32%), level with isolated mode, and
+setting four pragmas again instead of one is inside the spread. The welcome
+page there: 5.99 M without the pool, 5.96 M with it.
 
 **What cannot be given back.** The query, the 20 models and their JSON,
 which are Laravel's and the same in every mode. A request that touches no

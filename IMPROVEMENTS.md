@@ -2700,7 +2700,7 @@ connection ended: a request that kept a connection while its task waited
 for one never ended, and a thread full of such requests served nothing more
 (a Laravel app with MariaDB, 8 requests in flight that each run two tasks
 that query: all 504 at the deadline, and no answer to a plain page two
-minutes later; with the change, the 504s and then 10 ms for the next page).
+minutes later; with the change, the 504s, and the next page 0.6 s later).
 The middle column is that change alone: inside the spread of the rounds.
 
 **What cannot be given back.** The wait and the wake themselves, two

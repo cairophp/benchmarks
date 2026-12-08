@@ -2577,6 +2577,81 @@ once and the first answer counts, a function that gave none fails as
 that crosses is checked on the side that reads it, and a panic is caught
 in the crate and fails its own call.
 
+## 39. Offload threads run `server.php` at their first job
+
+[cairophp/cairo#176](https://github.com/cairophp/cairo/pull/176).
+
+**Root cause first.** Every thread ran `server.php` when the server started,
+the offload threads too, and where nobody names a number of them there is
+one for each CPU. For a framework `server.php` is the boot of the app, so a
+Laravel app on four CPUs booted nine times (four request threads, four
+offload threads, the declaration) and kept nine apps in memory, of which an
+app that never calls `offload()` uses five.
+
+**The change.** Where no number of offload threads is named, an offload
+thread runs `server.php` when its first job arrives. An app that names a
+number gets its threads booted at start, as before.
+
+Cloud VM, 4 vCPUs, PHP 8.6, a Laravel 13.45 app in fiber mode:
+
+| | before | after |
+|---|---:|---:|
+| Boots of the app at start | 9 | 5 |
+| Anonymous memory of the process (`Pss_Anon`) | 53.3 MB | 45.1 MB |
+| The first `offload()` job of a thread | | +25 ms, once |
+
+**What cannot be given back.** The boot itself: a thread that does run a
+job pays it then instead of at start, and an app that wants no first job to
+wait names its number of offload threads.
+
+## 40. Laravel's SQLite connection comes from the thread's pool
+
+[cairophp/laravel#16](https://github.com/cairophp/laravel/pull/16).
+
+**Root cause first.** On a page that reads 20 Eloquent models from SQLite
+and returns them as JSON, fiber mode needed a third more CPU than isolated
+mode through Octane (13.23 M cycles a request against 9.86 M on the laptop),
+on a page with no wait where the two should be near.
+Not the new world of each request (about 90 µs): SQLite was the one driver
+whose connections did not come from the thread's pools, and a world starts
+with the app's SQLite connection as boot left it, disconnected. So every
+request opened the file again: a new PDO, Laravel's pragmas, SQLite's read
+of the schema, and the close at the world's end, 203 µs for the connection
+and its first query. Counted: 190 opens of the file in 200 requests. Octane's
+worker keeps its one connection open.
+
+**The change.** SQLite has a pooled connection class like the other
+drivers. Before the next request has a connection, the pool sets what
+Laravel's connector sets on a new one (0.5 µs for one pragma, 1.7 µs for
+three), so a request that turned its foreign keys off leaves them off for
+nobody. An in-memory database stays unpooled. The pool of a file has a
+limit of its own (1024 for a thread) and not `--pool-max`: a request keeps
+its SQLite connection until it ends, and with a server's limit the tasks of
+requests that each held one waited for each other.
+
+Cloud VM, 4 vCPUs, Laravel 13.45, Cairo 0.15.2 (PHP 8.6), four threads with
+8 requests in flight each, production settings, array sessions,
+`ab -k -c 32 -n 10000` after a warm-up, the pool off and on in turn, medians
+of five rounds. CPU is the server process's for a request:
+
+| | pool off | pool on | |
+|---|---:|---:|---:|
+| 20 models from SQLite as JSON, CPU a request | 4,489 µs | 3,511 µs | −22% (rounds −21 to −24%) |
+| The same, requests a second | 832 | 1,091 | +31% |
+| The welcome page (no query), CPU a request | 1,688 µs | 1,614 µs | inside the spread of its rounds |
+
+Three more rounds on the final commit, at a slower hour of the same VM:
+4,748 and 3,866 µs (−19%, rounds −12 to −24%).
+
+The i7-8565U laptop, the first version of the change (without the pragmas
+set again), in CPU cycles for a request because that machine's clock moves
+between runs: 13.23 M without the pool and 9.81 M with it (−26%), 904 and
+1,280 requests a second. Isolated mode through Octane: 9.86 M.
+
+**What cannot be given back.** The query, the 20 models and their JSON,
+which are Laravel's and the same in every mode. A request that touches no
+database gains nothing.
+
 ## Tried and not kept
 
 | Change | Result | Branch |

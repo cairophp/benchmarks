@@ -2737,6 +2737,41 @@ before, 2,919, 2,924 and 2,783 after. Nothing to measure: 20 closures are
 8 µs. One request of 50,000 statements (an import, a report): 40 MB kept
 until the request ends before, under 1 MB after, in 6.9 s either way.
 
+## 42. What a pooled connection keeps of a request, and what cleaning it costs
+
+Not a gain: the cost of an option, recorded so that nobody has to measure it again.
+cairophp/laravel#18 and #19 (2026-12-08). A pooled connection goes from one request to the
+next with what the first one left on it, as with any pool (Go's `database/sql`, HikariCP,
+Octane on any server). `'reset' => true` in a connection's `pool` entry cleans it, and is off
+by default, so the default pays nothing.
+
+Cloud VM, 4 vCPU, Cairo 0.15.2, fiber mode with 4 threads and 8 requests in flight each,
+production settings, `ab -k -c 32 -n 10000`, both sides served in turn.
+
+**SQLite** (a connection that a request left changed is closed: the pool compares it with how
+it was opened). CPU per request of the server, median:
+
+| | `/users` (20 Eloquent models as JSON) | a page with one `select 2` |
+|---|---|---|
+| PHP 8.6, 5 rounds | 3,847 → 3,915 µs (+2%), 996 → 980 req/s | 1,501 → 1,638 µs (+9%), 2,538 → 2,344 req/s |
+| PHP 8.3, 3 rounds | 4,607 → 4,670 µs (inside the spread) | 1,611 → 2,195 µs (+36%), 2,392 → 1,726 req/s |
+
+Once per real request on PHP 8.6: 30 settings read 67 to 89 µs, the database list 11 to 15,
+collations and `LIKE` 22 to 26, PDO's attributes 4. SQLite's list of all its functions alone is
+180 to 190 µs, which is why a `Pdo\Sqlite` subclass notes added functions itself on PHP 8.4 and
+newer, and why PHP 8.3 pays 0.5 ms.
+
+**PostgreSQL 16** (`DISCARD ALL`, then the config's settings again: two more round trips):
+a page that reads 50 rows 1,607 → 1,518 req/s (-6%), a page with one query 1,938 → 1,755 (-9%).
+
+**MariaDB 10.11**, not built: one `SET` statement for the common settings measured 1,431 →
+1,310 req/s (-8%) and 1,794 → 1,668 (-7%), and leaves user variables and temporary tables, which
+no SQL statement clears; the protocol's reset command is not reachable from PDO.
+
+What the measuring taught: a loop is no guide for a per-request cost. The SQLite look measured
+124 µs in a loop and 300 to 600 µs once per real request in its first version (cold caches: a
+statement costs about 0.8 µs in a loop and 2.6 µs in a request). Measure inside the served app.
+
 ## Tried and not kept
 
 | Change | Result | Branch |

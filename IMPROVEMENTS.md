@@ -2662,6 +2662,50 @@ page there: 5.99 M without the pool, 5.96 M with it.
 which are Laravel's and the same in every mode. A request that touches no
 database gains nothing.
 
+## 41. A pool defers a fiber's release once, and its wait ends with the request
+
+[cairophp/cairo#178](https://github.com/cairophp/cairo/pull/178).
+
+**Root cause first.** Found while measuring what it costs to end a pool's
+wait at its request's deadline (below). A fiber's connection goes back when
+the fiber ends, which `Cairo\Pool::get()` has the fiber's context do with a
+deferred closure, once: it asked the `WeakMap` of held connections whether
+the context was known. `WeakMap::offsetExists()` is false for a value of
+null, which is what `put()` leaves, so every `get()` after a `put()` deferred
+another closure, kept until the fiber ended. A request of cairophp/laravel
+takes and gives back for each statement under `--pool=statement`, and for
+each Redis command.
+
+**The change.** The contexts that release are a `WeakMap` of their own.
+
+Cloud VM, 4 vCPUs, PHP 8.6, native builds of cairo main (5d894c2) and the
+branch. Two fibers pass a pool's one connection back and forth, so each
+turn is a `get()` that waits and a `put()` that wakes; 20,000 turns each,
+medians of 9 runs, three rounds with the builds in rotation:
+
+| | main | the wait under its context | and the release deferred once |
+|---|---:|---:|---:|
+| ns a turn, round 1 | 599 | 789 | 335 |
+| round 2 | 806 | 653 | 312 |
+| round 3 | 836 | 683 | 207 |
+| fastest run of the three rounds | 486 | 453 | 190 |
+| kept until the fibers end, 40,000 turns | 16.6 MB | 16.6 MB | 138 KB |
+
+400,000 turns ran into `memory_limit` on main.
+
+**The wait, measured beside it.** The same pull request has every wait of a
+pool park on the thread under its fiber's context, where a wait with no
+`acquireTimeout` was a bare `Fiber::suspend()` that only a returned
+connection ended: a request that kept a connection while its task waited
+for one never ended, and a thread full of such requests served nothing more
+(a Laravel app with MariaDB, 8 requests in flight that each run two tasks
+that query: all 504 at the deadline, and no answer to a plain page two
+minutes later; with the change, the 504s and then 10 ms for the next page).
+The middle column is that change alone: inside the spread of the rounds.
+
+**What cannot be given back.** The wait and the wake themselves, two
+switches of fibers a turn.
+
 ## Tried and not kept
 
 | Change | Result | Branch |

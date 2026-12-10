@@ -2952,6 +2952,66 @@ millisecond, so room that comes is found up to a millisecond late, as
 before. And a server with this many requests waiting is still overloaded:
 the line only keeps the wait from taking the CPU that the answers need.
 
+## 46. A thread keeps the idle fibers its load used, and gives them back
+
+[cairophp/cairo#181](https://github.com/cairophp/cairo/pull/181).
+
+**Root cause first.** A fiber that has answered its request waits for the
+next one, and a thread kept 64 of them. Past that, a fiber that ended
+unmapped its stack, and `munmap` has the kernel interrupt every other CPU
+that runs a thread of the process (a TLB shootdown: `flush_tlb_mm_range` and
+`smp_call_function_many_cond` were 8.1% of all samples on 2 CPUs). So a
+thread with more than 64 requests waiting at once mapped and unmapped a
+stack for each of the others: four system calls and a page fault for the
+fiber itself (3.8 µs against 0.8 for one that is reused), and the interrupt
+on the other CPUs. A run on one CPU hides it.
+
+**The change.** The list of idle fibers grows with the load, to 1,024 at
+most. Every second the thread's loop ends half of the idle fibers above 8
+that nothing took during that second (the lowest count the list had in it),
+the oldest first. A steady load keeps what it uses, and the fibers of a
+burst are gone about ten seconds after it. Options: a larger constant (the
+same speed, and a thread keeps every stack of its largest burst for good,
+with the pages each touched); grow and give back (kept); `madvise` on the
+stack of an idle fiber instead of ending it (the same interrupt as `munmap`,
+not built).
+
+The same VM, 2 PHP threads on 2 CPUs, wrk on the other two, a handler that
+waits 20 ms, four rotated rounds, medians:
+
+| Requests waiting | main, req/s | branch, req/s | CPU a request | p99 |
+|---:|---:|---:|---|---|
+| 1,024 | 28,305 | 38,103 (+35%) | 65.4 → 45.5 µs | 60 → 40 ms |
+| 256 | 11,962 | 12,010 | 71.8 → 68.2 µs | 25 → 25 ms |
+| 64 | 3,066 | 3,072 | 97.1 → 92.0 µs | 22 → 22 ms |
+| hello, 64 connections | 54,796 | 55,321 | 34.4 → 34.4 µs | 5 → 5 ms |
+
+**The floor.** Measured with a build that takes the floor from the
+environment, after a burst of 1,024 and 15 quiet seconds: a burst of 64 ran
+at 3,000 to 3,050 req/s with every floor (0, 4, 8, 16, 32, 64) and on main,
+and made 81, 64, 60, 43, 11 and 0 new fibers. The floor does not show in
+speed; it is what a quiet thread holds. The fiber stacks of both threads,
+counted from the process's memory map, with a handler whose stack is 190 KB
+deep when it waits:
+
+| After the burst | main | floor 0 | floor 8 (kept) | floor 64 |
+|---|---:|---:|---:|---:|
+| 0.4 s | 128 stacks, 25 MB | 430, 84 MB | 430, 84 MB | 440, 86 MB |
+| 3 s | 128, 25 MB | 107, 21 MB | 118, 23 MB | 260, 51 MB |
+| 6 s | 128, 25 MB | 12, 2 MB | 28, 5 MB | 139, 27 MB |
+| 15 s | 128, 25 MB | 0 | 16, 3 MB | 128, 25 MB |
+
+With a handler that only sleeps the stacks are 9 MB at 0.4 s (1,070 of
+them) and 0.1 MB at rest, against 0.6 MB on main.
+
+**What cannot be given back.** For a few seconds after a burst a thread
+holds more stacks than before (84 MB against 25 in the deep test), though
+never more than the burst itself had mapped. The rest of the process keeps
+its peak as before: PHP's heap and Go's were 50 MB larger at rest after the
+deep burst on the branch, which had a fifth more requests in flight at the
+peak. With 64 requests or fewer waiting on a thread, which is what a
+framework's requests are, nothing changes.
+
 ## Tried and not kept
 
 | Change | Result | Branch |
@@ -3013,6 +3073,8 @@ the line only keeps the wait from taking the CPU that the answers need.
 | A first buffer of 8 KiB and then 64 KiB for a body without a length (step 44; kept at first, from a table of three runs a cell) | 9,466 req/s against 9,971 before for a chunked order of 12 KB, and 64 KiB of the budget for a body of 8 KiB and a byte | 8 KiB that doubles |
 | 8, 32, then 64 KiB (step 44) | 10,044 against 10,331 req/s at 12 KB, 3,007 against 2,970 at 50 KB: inside the spread, for a rule of its own and up to four times what was sent held | 8 KiB that doubles |
 | A pooled buffer of 64 KiB for a body without a length (step 44) | Not built: every request that waits for its body would still hold 64 KiB of the budget | – |
+| A fixed 1,024 idle fibers for a thread (step 46) | The same speed as the list that grows and gives back; a thread then keeps every stack of its largest burst for good | grow, then give back |
+| A floor of 0 or of 64 for the idle fibers (step 46) | About 3,000 req/s in a burst of 64 after a quiet time with every floor; 64 holds 25 MB of deep stacks at rest where 8 holds 3, and 0 saves those 3 for 21 more new fibers in that burst | 8 |
 
 ## Where the time goes now
 

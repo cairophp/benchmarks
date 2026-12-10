@@ -3012,6 +3012,121 @@ deep burst on the branch, which had a fifth more requests in flight at the
 peak. With 64 requests or fewer waiting on a thread, which is what a
 framework's requests are, nothing changes.
 
+## 47. Under overload the newest request goes first
+
+[cairophp/cairo#183](https://github.com/cairophp/cairo/pull/183),
+[cairophp/laravel#23](https://github.com/cairophp/laravel/pull/23),
+[cairophp/octane#20](https://github.com/cairophp/octane/pull/20). The kit is
+[overload/](overload/README.md).
+
+**Root cause first.** On a laptop, Laravel on one CPU answered 115 requests
+a second, and past that rate it answered nobody in time, on Cairo and on
+FrankenPHP alike. The requests that wait for a PHP thread, or for a place
+among a thread's requests in flight, were served in the order they came.
+With more requests than the server can run that queue only grows, until
+each request that gets its turn has waited about as long as its client is
+willing to: the server works at full speed and every answer is late. A
+request whose client left while it waited was already dropped, so that was
+not it. The collapse comes when the requests that may wait, divided by what
+the server answers in a second, is more than the time a client waits.
+
+**The change.** Requests are handed out oldest first until the oldest has
+waited 0.1 s, and newest first from then on (`App::newestFirstAfter()`).
+The newest request is the one whose client is surely still there, and the
+old ones cost nothing while they wait and leave the queue when their
+clients do. `App::maxQueueWait()`, off unless an app asks for it, refuses a
+request that has waited that long with a 503 right then. The queue of
+isolated and classic mode is a linked hash map in C (a list for the order,
+a hash table by id), so a request whose client left is out at once from
+wherever it is. In fiber mode with no cap a request waits in its thread's
+inbox, which nothing can take it out of: the loop now does not begin a
+call whose client has left.
+
+Options: the order of arrival (before); a ring in place of the queue (a
+ring serves in order too, and the hand-over it would save is 0.1 to 0.7% of
+a request); always newest first (in a short burst the first request would
+wait for all the others); oldest first, then newest first (kept); only
+refusing after a longest wait (kept as an option: each refusal is an error
+for a client that might have waited). For taking a request out of the
+queue: lazily, when a thread reaches its id (under newest first the old end
+is never reached, and the dead entries grew by 300 a second, 1,498 to
+17,951 in 60 s); a pointer of Go's to the node in C (who owns the node then
+needs a second lock); the linked hash map (kept: 1,497 to 1,499 entries in
+the same test, all live).
+
+One cloud VM, 2 PHP threads on CPUs 0 and 1, `overload/run.sh`: a page that
+takes 8 ms of CPU (250 requests a second is its capacity), 750 requests a
+second for 60 s, clients that give up after 5 s, 1,500 requests under way
+at most. Good answers a second:
+
+| | main | branch | median good answer |
+|---|---:|---:|---|
+| isolated | 89.0 | 251.9 | 5.0 s → 10 ms |
+| isolated, `maxQueueWait(1)` | | 246.8, and 500 refused a second | 9 ms |
+| isolated, `newestFirstAfter(0)` | | 107.0 | 5.0 s |
+| fibers, `maxInFlight(8)` | 78.6 | 239.6 | 5.0 s → 68 ms |
+| fibers, `maxInFlight(8)`, `maxQueueWait(1)` | | 245.5, and 500 refused a second | 66 ms |
+| fibers, no cap | 30.5 | 180.6 | 5.0 s → 5.0 s |
+| fibers, no cap, `WAITS=1` (the page waits after each millisecond of its work) | 30.0 | 69.8 | 5.0 s |
+
+Not overloaded, hello at `wrk -c64`, rotated runs, requests a second
+(median and range): isolated 38,060 (33,020 to 42,655) on main and 40,281
+(36,266 to 46,888) on the branch, 8 runs each; fibers with no cap 43,485
+and 45,822, 8 runs each; fibers with `maxInFlight(8)` 34,515 (31,080 to
+36,731) and 33,811 (29,025 to 38,129), 12 runs each. Equal within the
+noise of the machine. The places of `maxInFlight()` were a channel, which
+cannot hand out newest first: a list of waiters under a mutex takes 1.8 µs
+for a wait, with no allocation, against 1.35 to 3.2 µs for the channel with
+a context (64 callers for 16 places). A first version that allocated for
+each wait cost hello 5.7% there and was replaced.
+
+**Laravel.** Laravel 13 through Octane on the same VM, 2 threads, MariaDB
+on a CPU of its own, a page of 50 rows with their authors (298 requests a
+second in fiber mode with `wrk -c16`, 235 in isolated mode), 900 requests a
+second for 60 s, clients that give up after 5 s, 3,000 under way at most.
+Good answers a second, each run:
+
+| | main | branch | branch, `--max-queue-wait=1` |
+|---|---|---|---|
+| isolated | 66.8, 74.2 | 266.6, 257.9 | 236.8, 244.9 |
+| fibers | 54.6, 46.9 | 260.6, 260.7, 287.1, 306.9 | 244.9, 259.8 |
+| fibers, `--stop-when-client-leaves` | 39.6, 62.0 | 251.4, 235.4, 274.9, 320.0 | 228.6, 226.0 |
+
+The median good answer went from 4.9 s to 60 ms in fiber mode and to 9 ms
+in isolated mode. With `--max-queue-wait=1` no client timed out, and 650 a
+second were refused. With the one-row page of the earlier benchmarks (930
+requests a second) and 1,500 under way, main does not collapse at 3 times
+its capacity: the queue is 1.6 s long, which a client that waits 5 s sees
+through.
+
+**Stopping a request whose client left.** The Laravel runtime runs a
+request to its end when its client leaves. `stop_when_client_leaves`
+(`--stop-when-client-leaves`, off by default) has it end at its next wait
+instead, as a Go server's handler does; Octane's isolated mode always did.
+In the table above it makes no difference, on main or on the branch: a
+server that is short of CPU loses its time in the queue, not in requests
+that run for nobody. It matters where requests wait while their clients
+leave. Fiber mode, 2 threads with 8 requests each, one request in five
+waits 3 s for a slow dependency, 60 requests a second, clients that give up
+after 1 s (48 good answers a second is all there can be):
+
+| | setting off | setting on |
+|---|---|---|
+| main | 21.5, 22.6 | 47.9, 48.7 |
+| branch | 22.2, 22.0 | 47.5, 47.5 |
+
+With the setting off a slow request holds its place for 3 s, the last two
+of them for a client that has left, and the quick requests wait behind it.
+
+**What cannot be given back.** Fiber mode with no cap still serves a
+thread's inbox in the order of arrival, so it gains only what the requests
+of clients that left no longer cost (30.5 to 180.6, and their median is
+still 5 s): `maxInFlight()` is what gives a fiber-mode server the policy.
+A request that runs code which never waits is not stopped when its client
+leaves, in any mode, before its deadline. And newest first is unfair by
+design: under overload the requests that came first are the ones that time
+out.
+
 ## Tried and not kept
 
 | Change | Result | Branch |

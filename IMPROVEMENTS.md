@@ -2772,6 +2772,148 @@ What the measuring taught: a loop is no guide for a per-request cost. The SQLite
 124 µs in a loop and 300 to 600 µs once per real request in its first version (cold caches: a
 statement costs about 0.8 µs in a loop and 2.6 µs in a request). Measure inside the served app.
 
+## 43. An answer of 2 KiB or more is lent to Go, not copied
+
+[cairophp/cairo#180](https://github.com/cairophp/cairo/pull/180).
+
+**Root cause first.** Found while timing every stage of the hand-over
+between Go and the PHP threads (a build with a timer around each stage). An
+answer comes to Go as a message in C's memory, and the one goroutine that
+collects the answers copied its body into Go's memory, unless the body was
+32 KiB or more: that one stayed in the message (lent), and the request freed
+it once it was written to its client. The stage timer showed the copy itself
+as small: 0.3 µs at 1 KiB, 0.6 at 4 KiB, 1.5 at 16 KiB, 2.3 at 30 KB. A
+request with such an answer cost far more than that, because each copy is
+garbage that Go's collector has to find again. `GODEBUG=gctrace=1`, a route
+that answers 16 KiB, 5 s of load on 2 CPUs (one run each, on the VM as it
+was before it restarted in the middle of this work):
+
+| | collections a second | the collector's CPU a request | CPU a request |
+|---|---:|---:|---:|
+| copied | 36 | 7.9 µs | 65.5 µs |
+| lent | 10 | 2.1 µs | 47.7 µs |
+
+The collector's own time is a third of the difference; the rest was not
+broken down (the allocator's work for each copy, and memory that is cold
+when it is written and read once).
+
+**The change.** The limit is 2 KiB. Cloud VM, 4 vCPUs (Xeon, 2.1 GHz), PHP
+8.6, native builds of cairo main (fd62164, v0.15.3) and the branch; the
+server on 2 CPUs with 4 PHP threads, wrk with 64 connections on a third; a
+route that answers n bytes; medians of 4 rounds with the builds in rotation:
+
+| Answer | main, req/s | branch, req/s | | CPU a request |
+|---|---:|---:|---:|---|
+| 1 KiB (copied either way) | 54,510 | 53,041 | noise | 35.1 → 36.0 µs |
+| 2 KiB | 50,759 | 53,769 | +5.9% | 37.5 → 35.8 |
+| 3 KiB | 51,264 | 53,625 | +4.6% | 37.2 → 36.0 |
+| 4 KiB | 44,245 | 47,141 | +6.5% | 43.2 → 40.5 |
+| 8 KiB | 37,155 | 42,730 | +15% | 51.2 → 44.5 |
+| 16 KiB | 33,019 | 41,301 | +25% | 57.0 → 46.2 |
+| 30 KB | 26,498 | 38,288 | +44% | 71.2 → 50.0 |
+
+**Where the limit is.** The probe build can lend from any size. Lent from
+1 KiB against copied, 8 runs each in the order A B B A B A A B: 1 KiB 49,040
+and 49,297 req/s, 1.5 KiB 48,927 and 49,274, 2 KiB 48,581 and 50,811, 3 KiB
+47,168 and 48,352. Below 2 KiB nothing: a lent body is freed with a call
+into C of its own, where the copies are freed in one call for all that the
+collector took together.
+
+**On real pages.** The chirps API (a page of 29 KB from three MariaDB
+queries, plain PHP, 4 threads, 32 connections), lent from 4 KiB against main,
+4 rotated pairs: 572 → 551 µs of CPU a request (-3.7%), 3,188 → 3,267 req/s,
+which is inside the spread of the runs. The same page from Laravel (10,200 µs
+a request): nothing to measure.
+
+**What cannot be given back.** The one copy that is left, from PHP's string
+into the message: a `zend_string` is in the PHP request's memory, which only
+its thread may free, and the thread goes on to its next request at once.
+
+## 44. A body without a length starts with 8 KiB, not 64
+
+[cairophp/cairo#180](https://github.com/cairophp/cairo/pull/180).
+
+**Root cause first.** A request body with no `Content-Length` (chunked, as
+a proxy or a client that streams sends it) was read into a first buffer of
+64 KiB, because nothing says how much will come. Go clears what it
+allocates, and gives an allocation of that size spans of its own: a JSON
+POST of 270 bytes sent chunked cost 68 to 78 µs of CPU, where the same POST
+with its length cost 44 to 47. Each such request also took 64 KiB of the
+server's body budget before a byte of its body had come.
+
+**The change.** The first buffer of such a body is 8 KiB, and a body that
+does not fit goes on with 64 KiB and doubles from there, as before. Options,
+the time to read a body in a micro-benchmark of `readBody` (2 CPUs, µs,
+medians of 3):
+
+| Body | 64 KiB first (before) | 8 KiB, doubling | 4 KiB, then 64 KiB | 8 KiB, then 64 KiB (kept) |
+|---|---:|---:|---:|---:|
+| 270 bytes | 17.3 | 4.9 | 4.1 | 5.5 |
+| 3 KB | 19.4 | 5.2 | 4.0 | 5.1 |
+| 6 KB | 17.7 | 5.3 | 20.4 | 5.4 |
+| 12 KB | 17.5 | 11.9 | 23.0 | 18.9 |
+| 20 KB | 19.0 | 25.5 | 23.6 | 19.5 |
+| 50 KB | 17.9 | 41.2 | 22.4 | 19.4 |
+| 200 KB | 115 | 169 | 150 | 131 |
+
+A first buffer that goes on doubling allocates and copies three or four
+times on its way to 64 KiB. The kept form is one small buffer in front of
+what the code did before.
+
+On requests, the same VM and setup as step 43, builds in rotation:
+
+| | 64 KiB first | 8 KiB, then 64 KiB | |
+|---|---:|---:|---|
+| JSON POST of 270 bytes, chunked, 4 rounds | 28,570 req/s, 67.5 µs | 35,654 req/s, 54.5 µs | +25% |
+| a chunked body of 20 KB, 4 rounds | 9,344 req/s, 211 µs | 8,976 req/s, 220 µs | inside the spread (8,035 to 9,692) |
+| the POST with its length, 4 rounds | 43,774 req/s | 42,679 req/s | not touched |
+
+Six rounds before the machine restarted, 64 KiB first against 8 KiB that
+doubles and 4 KiB that doubles: the chunked POST 24,412, 39,270 and 37,342
+req/s (78.3, 48.9 and 51.4 µs).
+
+**What cannot be given back.** A chunked POST is still slower than one with
+its length (35,654 against 42,679 req/s): net/http's reader of chunks, and a
+buffer that is larger than the body.
+
+## 45. One call looks for room in a full inbox, the others wait in line
+
+[cairophp/cairo#180](https://github.com/cairophp/cairo/pull/180).
+
+**Root cause first.** An inbox takes 4,096 events for its thread. A call
+that found every usable inbox full looked again every millisecond, each
+call with a timer of its own. With more requests waiting than the inboxes
+take, those timers were most of what the server did: one PHP thread whose
+requests burn 20 ms each, 10,000 connections, 2 CPUs: Go's threads took 158%
+of a CPU, and the PHP thread, which is the one that answers, got 42% of its
+own.
+
+**The change.** The calls that wait stand in a line, a channel of one
+place: the first looks every millisecond, and the others wait for its place
+or for the end of their context. A call that finds room never touches the
+line. Options: a timer for each call (before); the line; a signal from the
+thread when it takes its events, which it does in C with no call into Go
+(that is what keeps a request's hand-over cheap, steps 30 to 33); refusing
+the request, which is another behaviour (such a request waits for its
+deadline today).
+
+The same VM, one PHP thread on 2 CPUs, a handler that burns 20 ms, wrk on a
+third CPU, 10 s:
+
+| Connections | main, req/s | branch, req/s | Go's threads on main | on the branch | the PHP thread on main | on the branch |
+|---:|---:|---:|---:|---:|---:|---:|
+| 3,000 | 49.4 | 49.4 | 1% of a CPU | 1% | 101% | 100% |
+| 6,000 | 46.9 | 49.1 | 132% | 6% | 66% | 101% |
+| 10,000 | 43.5 | 48.9 | 158% | 6% | 42% | 100% |
+
+Two threads, 12,000 connections, two rounds in turn: 79.8 and 80.9 req/s on
+main, 97.3 and 96.7 on the branch (+21%).
+
+**What cannot be given back.** The first in line still looks every
+millisecond, so room that comes is found up to a millisecond late, as
+before. And a server with this many requests waiting is still overloaded:
+the line only keeps the wait from taking the CPU that the answers need.
+
 ## Tried and not kept
 
 | Change | Result | Branch |
@@ -2828,6 +2970,10 @@ statement costs about 0.8 µs in a loop and 2.6 µs in a request). Measure insid
 | Offsets with `unsafe` in the decoder of a native function's argument instead of `reflect` (step 36) | 61 ns against 62 to 66 for decode, run and encode of four floats: nothing to gain for the risk | `reflect` |
 | The strings of a call's arguments sharing one copy of them instead of a copy each (step 36) | 766 ns against 720 for an order of 9 fields, for 5 allocations instead of 12 | not kept |
 | The decoder's reader kept in a pool so that a pointer to it can be passed on (step 36) | 25 ns more for an empty call | the reader passed by value, the decoder returns its place |
+| Answers lent to Go from 1 KiB instead of 2 (step 43) | 49,040 against 49,297 req/s at 1 KiB, 48,927 against 49,274 at 1.5 KiB: nothing, for a call into C to free each | 2 KiB |
+| A first buffer of 4 KiB for a body without a length (step 44) | 4.1 µs to read 270 bytes against 5.5, and 20.4 against 5.4 for a body of 6 KB | 8 KiB |
+| A first buffer of 8 KiB that goes on doubling (step 44) | 25.5 µs against 19.5 at 20 KB, 41.2 against 19.4 at 50 KB, 169 against 131 at 200 KB | 8 KiB, then 64 KiB |
+| A pooled buffer of 64 KiB for a body without a length (step 44) | Not built: every request that waits for its body would still hold 64 KiB of the budget | – |
 
 ## Where the time goes now
 

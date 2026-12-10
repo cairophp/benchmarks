@@ -2841,36 +2841,74 @@ POST of 270 bytes sent chunked cost 68 to 78 µs of CPU, where the same POST
 with its length cost 44 to 47. Each such request also took 64 KiB of the
 server's body budget before a byte of its body had come.
 
-**The change.** The first buffer of such a body is 8 KiB, and a body that
-does not fit goes on with 64 KiB and doubles from there, as before. Options,
-the time to read a body in a micro-benchmark of `readBody` (2 CPUs, µs,
-medians of 3):
+**The change.** The first buffer of such a body is 8 KiB, and it doubles as
+the body fills it, as the buffer of a body with a length does from 64 KiB.
+Before it grows, the reader asks for one byte more: a body that ended
+exactly where its buffer did grew it for a read that found nothing.
 
-| Body | 64 KiB first (before) | 8 KiB, doubling | 4 KiB, then 64 KiB | 8 KiB, then 64 KiB (kept) |
-|---|---:|---:|---:|---:|
-| 270 bytes | 17.3 | 4.9 | 4.1 | 5.5 |
-| 3 KB | 19.4 | 5.2 | 4.0 | 5.1 |
-| 6 KB | 17.7 | 5.3 | 20.4 | 5.4 |
-| 12 KB | 17.5 | 11.9 | 23.0 | 18.9 |
-| 20 KB | 19.0 | 25.5 | 23.6 | 19.5 |
-| 50 KB | 17.9 | 41.2 | 22.4 | 19.4 |
-| 200 KB | 115 | 169 | 150 | 131 |
+The pull request first kept another form, 8 KiB and then 64 KiB, chosen
+from a table of three runs a cell. A review of the pull request said two
+things of it, and both hold: a body of exactly 8,192 bytes took 64 KiB and
+a new buffer (the same was true before, at 65,536 bytes), and every body of
+8 to 64 KiB took 64 KiB of the budget whatever it sent. Measured again, 12
+runs a cell in four rotated rounds, the time to read a body in a
+micro-benchmark of `readBody` (2 CPUs, µs, medians):
 
-A first buffer that goes on doubling allocates and copies three or four
-times on its way to 64 KiB. The kept form is one small buffer in front of
-what the code did before.
+| Body | 64 KiB first (before) | 8 KiB, then 64 KiB | the same, asked before it grows | 8, 32, then 64 KiB, asked | 8 KiB that doubles, asked (kept) |
+|---|---:|---:|---:|---:|---:|
+| 270 bytes | 21.4 | 6.3 | 6.2 | 6.3 | 6.3 |
+| 6 KB | 21.6 | 6.5 | 6.4 | 6.4 | 6.4 |
+| 8,192 bytes | 21.8 | 25.1 | 6.4 | 6.3 | 6.4 |
+| 12 KB | 21.7 | 25.2 | 25.1 | 16.9 | 12.2 |
+| 20 KB | 20.4 | 25.9 | 25.4 | 16.9 | 23.2 |
+| 30 KB | 22.2 | 26.5 | 26.0 | 17.5 | 23.8 |
+| 50 KB | 23.2 | 27.7 | 26.7 | 37.2 | 42.5 |
+| 100 KB | 64.6 | 65.0 | 64.0 | 75.8 | 81.3 |
+| 200 KB | 155 | 172 | 156 | 164 | 167 |
 
-On requests, the same VM and setup as step 43, builds in rotation:
+The time follows the bytes that are allocated on the way. No form wins at
+every size: the jump to 64 KiB is 4 µs behind the code before it from 8 to
+64 KiB, and the two that grow in steps win below 32 KB and lose 14 to 19 µs
+above. What a body takes from the budget:
+
+| Body without a length | before | 8 KiB, then 64 KiB | 8 KiB that doubles, asked (kept) |
+|---|---:|---:|---:|
+| up to 8,191 bytes | 64 KiB | 8 KiB | 8 KiB |
+| 8,192 bytes | 64 KiB | 64 KiB | 8 KiB |
+| up to 16 KiB | 64 KiB | 64 KiB | 16 KiB |
+| up to 32 KiB | 64 KiB | 64 KiB | 32 KiB |
+| up to 64 KiB | 64 KiB (128 at 65,536 bytes) | 64 KiB (128 at 65,536 bytes) | 64 KiB |
+
+On requests, the same VM and setup as step 43, builds in rotation. The 270
+bytes are of the first form, whose way for a body under 8 KiB is the kept
+one's:
 
 | | 64 KiB first | 8 KiB, then 64 KiB | |
 |---|---:|---:|---|
 | JSON POST of 270 bytes, chunked, 4 rounds | 28,570 req/s, 67.5 µs | 35,654 req/s, 54.5 µs | +25% |
-| a chunked body of 20 KB, 4 rounds | 9,344 req/s, 211 µs | 8,976 req/s, 220 µs | inside the spread (8,035 to 9,692) |
 | the POST with its length, 4 rounds | 43,774 req/s | 42,679 req/s | not touched |
 
 Six rounds before the machine restarted, 64 KiB first against 8 KiB that
 doubles and 4 KiB that doubles: the chunked POST 24,412, 39,270 and 37,342
 req/s (78.3, 48.9 and 51.4 µs).
+
+Larger bodies: an order in JSON, sent in chunks of 4 KB and decoded by its
+handler, four rotated rounds, medians, requests a second and CPU for a
+request (the three new forms all ask before they grow):
+
+| Body | 64 KiB first (before) | 8 KiB, then 64 KiB | 8, 32, then 64 KiB | 8 KiB that doubles (kept) |
+|---|---:|---:|---:|---:|
+| 12 KB | 9,971, 195.8 µs | 9,466, 206.7 µs | 10,044, 194.2 µs | 10,331, 189.7 µs |
+| 30 KB | 4,838, 407.9 µs | 4,869, 407.4 µs | 4,915, 403.8 µs | 4,840, 408.6 µs |
+| 50 KB | 3,065, 648.0 µs | 3,062, 649.3 µs | 3,007, 663.2 µs | 2,970, 667.5 µs |
+| 100 KB | 1,568, 1,271 µs | 1,549, 1,286 µs | 1,538, 1,293 µs | 1,532, 1,300 µs |
+
+The kept form is 3.6% ahead of the code before it at 12 KB, level at 30 KB,
+3% behind at 50 KB and 2% behind at 100 KB. The three forms are within 5% of
+each other everywhere, so the choice went by the other two things: doubling
+is the rule the code already had (one branch less than the jump), and a
+client makes the server hold at most twice what it has sent, where the jump
+let 8 KiB and a byte hold 64 KiB.
 
 **What cannot be given back.** A chunked POST is still slower than one with
 its length (35,654 against 42,679 req/s): net/http's reader of chunks, and a
@@ -2971,8 +3009,9 @@ the line only keeps the wait from taking the CPU that the answers need.
 | The strings of a call's arguments sharing one copy of them instead of a copy each (step 36) | 766 ns against 720 for an order of 9 fields, for 5 allocations instead of 12 | not kept |
 | The decoder's reader kept in a pool so that a pointer to it can be passed on (step 36) | 25 ns more for an empty call | the reader passed by value, the decoder returns its place |
 | Answers lent to Go from 1 KiB instead of 2 (step 43) | 49,040 against 49,297 req/s at 1 KiB, 48,927 against 49,274 at 1.5 KiB: nothing, for a call into C to free each | 2 KiB |
-| A first buffer of 4 KiB for a body without a length (step 44) | 4.1 µs to read 270 bytes against 5.5, and 20.4 against 5.4 for a body of 6 KB | 8 KiB |
-| A first buffer of 8 KiB that goes on doubling (step 44) | 25.5 µs against 19.5 at 20 KB, 41.2 against 19.4 at 50 KB, 169 against 131 at 200 KB | 8 KiB, then 64 KiB |
+| A first buffer of 4 KiB that doubles for a body without a length (step 44) | The chunked POST of 270 bytes 37,342 req/s against 39,270 with 8 KiB over six rounds: no gain, and one buffer more for a body of 4 to 8 KiB | 8 KiB |
+| A first buffer of 8 KiB and then 64 KiB for a body without a length (step 44; kept at first, from a table of three runs a cell) | 9,466 req/s against 9,971 before for a chunked order of 12 KB, and 64 KiB of the budget for a body of 8 KiB and a byte | 8 KiB that doubles |
+| 8, 32, then 64 KiB (step 44) | 10,044 against 10,331 req/s at 12 KB, 3,007 against 2,970 at 50 KB: inside the spread, for a rule of its own and up to four times what was sent held | 8 KiB that doubles |
 | A pooled buffer of 64 KiB for a body without a length (step 44) | Not built: every request that waits for its body would still hold 64 KiB of the budget | – |
 
 ## Where the time goes now

@@ -3127,6 +3127,212 @@ leaves, in any mode, before its deadline. And newest first is unfair by
 design: under overload the requests that came first are the ones that time
 out.
 
+## 48. Huge pages for opcache's memory
+
+[cairophp/cairo#188](https://github.com/cairophp/cairo/pull/188).
+
+**How steps 48 to 52 were measured.** On a cloud VM (4 virtual CPUs, Linux
+6.18, PHP 8.6.0 ZTS with the JIT on) whose speed moves by a quarter between
+runs, so two servers ran at the same time on ONE CPU, 2 PHP threads each,
+each with its own `wrk -t1 -c16` that sends a browser's 13 headers (wrk on
+a second CPU, MariaDB on a third), 3 s of warm-up and 10 s measured, fresh
+servers every round, 6 to 8 rounds. The number is the mean of the per-round
+ratios of the server's CPU time per request, with the range of the rounds;
+the same build against itself gives +0.7% and -0.3%, and under 2% is not a
+finding. Three apps: Laravel 13 on the cairophp/laravel runtime (`hello`,
+and a page that reads a row with its user), Symfony 8.2 on
+cairophp/symfony-runtime (`hello`, and a page with a query and a Twig
+template), and a plain PHP app on Cairo's own API (`hello`, and the same
+row from MariaDB). Where a change has a switch, one binary ran with it on
+and off.
+
+**Root cause first.** A framework's request walks through megabytes of
+compiled scripts in opcache's shared memory, and with the JIT through its
+code there. The CPU finds the memory behind an address in a small cache
+(the TLB), which holds a few thousand pages: 4 KiB each by default, 2 MiB
+with huge pages. PHP's own `opcache.huge_code_pages` does nothing under
+Cairo: it remaps PHP's own code, not this memory, and opcache turns it on
+by the name of the SAPI.
+
+**The change.** `cairo serve` asks the kernel itself. A goroutine reads
+`/proc/self/maps` for the shared anonymous mappings (opcache's, APCu's) and
+asks for each 2 MiB chunk of them that has a quarter of its pages in use to
+be collapsed into a huge page (`MADV_COLLAPSE`, Linux 6.1), after 1 s and
+then twice as long each time up to a minute, because opcache fills as
+requests come. A chunk that is done is remembered: each call has the kernel
+interrupt every CPU. `--huge-pages=false` or `CAIRO_HUGE_PAGES=off` turns it
+off. Options: this (kept; it needs no setting of the host and works where
+`transparent_hugepage/shmem_enabled` is `never`); telling users to change
+that host setting (a container cannot, and it is for every program);
+reserved huge pages (the host's administrator has to reserve them before
+the server starts).
+
+One binary, the whole stack of steps 48 to 52, the switch on against off:
+
+| Page | CPU per request | Requests per second |
+|---|---|---|
+| Laravel hello | -7.5% (-10.5 to -5.8) | +8.2% |
+| Laravel, a page that reads a row | -5.3% (-6.9 to -2.0) | +5.6% |
+| Symfony hello | -2.3% (-5.4 to +0.5) | +1.1% |
+| Symfony, a page with a query and a template | -2.4% (-3.8 to -0.1) | +2.6% |
+| Plain PHP hello | +0.2% (-1.3 to +1.3) | +1.7% |
+| Plain PHP, a page that reads a row | -0.5% (-1.2 to -0.1) | +0.7% |
+
+On the laptop (i7-8565U, static binary): the switch on against off, CPU per request, 6 rounds: Laravel hello -5.3% (-7.4 to -2.0), Laravel row -5.2% (-7.1 to -3.1), Symfony hello -0.6% (-1.6 to +0.0), Symfony posts -1.6% (-2.3 to -0.2), plain hello -0.3% (-2.2 to +0.7), plain row +0.1% (-0.8 to +1.9). Both sides showed the binary's own code on no huge page (`FilePmdMapped` 0).
+
+**PHP's heaps as well** (`USE_ZEND_ALLOC_HUGE_PAGES=1`, PHP's own switch),
+on top of the above: Laravel -0.9% and -0.7%, Symfony -0.3% and -0.2%,
+plain +0.2% and -0.3%, for 2 to 4 MiB of memory a thread. Not kept.
+
+**What cannot be given back.** A server has 2 to 4 MiB more memory in use (Laravel 132 to 135 MiB, Symfony 103 to 105, plain 88 to 90). A huge page that is partly used
+is wholly there. A kernel before 6.1, or one with transparent huge pages
+off, changes nothing. These numbers are a guest's on a cloud host: how much
+of the TLB a guest has is the host's choice.
+
+## 49. Laravel: each thread asks for a page the app does not have before it serves
+
+[cairophp/laravel#25](https://github.com/cairophp/laravel/pull/25), [cairophp/laravel#26](https://github.com/cairophp/laravel/pull/26).
+
+**Root cause first.** On the cairophp/laravel runtime each request runs in
+a new world, which starts with the app as its thread booted it. What Laravel
+builds on a request's way through the HTTP kernel, whatever the route (the
+pipeline with the global middleware, the request's services, the exception
+handler and its error page), every request built again, because no request
+had run before the worlds began: the bound measured on 13 December, with
+requests that share the app (unsafe, measurement only), was 32% of a hello
+and 17% of a page that reads a row.
+
+**The change.** Before a thread serves, it sends one GET for `/__cairo/warm`
+through the kernel, which the app answers with a 404, then the pages the app
+names in `warm` as before. An app with a route for every path is not asked,
+`warm_framework` turns it off, and every warm request has the header
+`X-Cairo-Warm: 1`. Options: this (kept: nobody has to name a page, and none
+of the app's controllers runs); only the pages an app names (what there was:
+the default names none); `/` by default (runs the app's own code at boot).
+
+The same binary and app, the setting on against off, 8 rounds:
+
+| Page | CPU per request | Requests per second |
+|---|---|---|
+| hello | -10.8% (-13.1 to -7.3) | +13.1% |
+| a row | -2.8% (-4.1 to -0.9) | +2.8% |
+
+On the laptop (i7-8565U, static binary): the setting on against off, 6 rounds: Laravel hello -5.1% (-6.6 to -3.9), Laravel row -3.4% (-4.3 to -2.6).
+
+**What only the app can give.** Its own pages warm (`CAIRO_WARM=/,/login`)
+measured about 4% more on the page that reads a row, and its database over a
+Unix socket instead of TCP 4.0%: `cairo:install` now says both.
+
+**What cannot be given back.** What a request builds that depends on its
+route or its user is built by every request: the rest of the bound above is
+Laravel's own code spread thin (nothing over 5 µs) and the move of a world's
+values at a switch (15 µs of a hello, 47 of the row's page).
+
+## 50. A framework's request and response cross once
+
+[cairophp/cairo#189](https://github.com/cairophp/cairo/pull/189), [cairophp/symfony-runtime#8](https://github.com/cairophp/symfony-runtime/pull/8).
+
+**Root cause first.** A Symfony hello on Cairo cost 127 µs of CPU on this
+VM: a plain hello on Cairo is 43, Symfony's own work 32 (the same in a bare
+loop around `$kernel->handle()`), and the rest was the way in and out.
+`Adapter::toSymfony()` made the request with `Request::create()`, which is
+HttpFoundation's helper for tests: it parses a URL that Cairo had built for
+it, writes the query string anew and adds headers the client did not send
+(4.8 µs in a hot loop, against 3.0 for the constructor). And the Symfony
+runtime handed the response over with its request, so it was prepared a
+second time (`prepare()`: 1 µs, and the conversion 1.8 µs against 0.55).
+In a server those cost two to three times the hot loop's numbers, with the
+caches cold.
+
+**The change.** The request is made as `Request::createFromGlobals()` makes
+it under PHP-FPM: from what the superglobals would hold, by the class's
+constructor or the factory the app set (`Request::setFactory()`). The
+Symfony runtime sends the response as the kernel returned it. An app sees
+it: a request has only the headers its client sent (no `User-Agent:
+Symfony`, no default `Accept`, `Accept-Language`, `Accept-Charset`), and
+`getRequestUri()` is the client's own text.
+
+| Page | CPU per request | Requests per second |
+|---|---|---|
+| Symfony hello | -6.2% (-9.8 to -3.3) | +4.3% |
+| Symfony, a query and a template | -2.6% (-4.7 to -0.8) | +3.6% |
+| Laravel hello | -3.0% (-5.9 to +0.3) | +3.3% |
+| Laravel, a row | -1.4% (-2.1 to -0.5) | +1.2% |
+
+On the laptop (i7-8565U, static binary): against the binary of step 48, 6 rounds: Symfony hello -4.7% (-5.6 to -4.1), Symfony posts -2.4% (-3.4 to -1.4) (with the Symfony runtime's change), Laravel hello -0.8% (-1.8 to +0.9), Laravel row +0.8% (-1.7 to +8.6): no change for Laravel here.
+
+**What cannot be given back.** `Superglobals::build()` is 2.6 µs of PHP for
+each request (1.5 µs could go with a version in C, not built: it is the
+code that reads a client's headers). Symfony's own 32 µs is Symfony's.
+
+## 51. A request's headers are written for PHP in one pass
+
+[cairophp/cairo#190](https://github.com/cairophp/cairo/pull/190).
+
+**Root cause first.** On a hello with a browser's 13 headers,
+`wire.AppendHeader` was 2.4 µs and the handler that deletes the names PHP
+would take for another one (`cleanHeaders`) 0.9 µs of 67 (the profile of 11
+December): the map was walked once to delete, once to collect its keys,
+sorted, and looked up again key by key.
+
+**The change.** The one place that writes a request for PHP filters, sorts
+and writes while it walks the map once, with room on the stack for 32
+headers; more are sorted by the library's sort, because their number is the
+client's choice (an insertion sort is quadratic there). PHP gets the same
+headers in the same order. Apart from the server, the two steps took about
+820 ns and the one pass takes about 580, with no allocation. Options: this
+(kept); the map's order (faster still, but the order PHP sees would change
+from request to request); inserting each header into its sorted place while
+collecting (as fast for 13 headers, quadratic for a client that sends
+thousands).
+
+| Page | CPU per request |
+|---|---|
+| Plain hello | -3.1% (-3.5 to -2.4), 45 to 44 µs |
+| Plain, a row | -0.5% (-1.3 to +0.6) |
+| Laravel hello, a row | -1.0% (-3.6 to +2.3), -0.6% (-2.6 to +0.6) |
+| Symfony hello, a query and a template | -0.7% (-2.8 to +1.1), -0.2% (-2.2 to +0.9) |
+
+On the laptop (i7-8565U, static binary): against the binary of step 50, 6 rounds: plain hello -1.8% (-3.3 to -0.3), plain row -0.9% (-2.1 to +0.1), Laravel hello +0.9% (-0.7 to +3.0), Symfony hello -1.5% (-5.9 to +1.5): under 2% on every page.
+
+A framework's page is ten to thirty times a plain hello, so the same
+microsecond does not show there.
+
+## 52. A server starts with mysqlnd's statistics off
+
+[cairophp/cairo#191](https://github.com/cairophp/cairo/pull/191).
+
+**Root cause first.** mysqlnd counts what it does in about 160 counters,
+one table for the process, and in PHP's thread-safe build every increment
+takes a lock on it. Under PHP-FPM each process has its own table and needs
+no lock; here the PHP threads of a server queue for it on every packet, and
+a thread that waits for it sleeps in the kernel (about 20 system calls a
+request on a page of two queries, against fewer than one). The docs told
+every app with MySQL to set `mysqlnd.collect_statistics = 0`.
+
+**The change.** It is a default of the server's SAPI, as `opcache.jit` is:
+a `php.ini` that turns the statistics on still counts, and `cairo php`
+keeps PHP's default. Options: the default (kept); the docs alone (what
+there was); a forced setting (nobody could read the counters).
+
+One binary, the setting on against off in `php.ini`, 2 threads on one CPU:
+
+| Page | CPU per request | Requests per second |
+|---|---|---|
+| Plain, a row | -4.8% (-6.1 to -3.7) | +5.4% |
+| Laravel, a row | -1.3% (-2.1 to -0.3) | +1.1% |
+
+On the laptop (i7-8565U, static binary): the setting on against off, 6 rounds: plain row -4.7% (-5.2 to -4.4), Laravel row -0.5% (-2.2 to +0.8); with 4 threads on 2 cores and 64 connections plain row -1.7% (-1.8 to -1.6), Laravel row -2.1% (-3.7 to -1.3), the same requests per second on both sides.
+
+On one CPU the threads rarely meet at the lock. With 4 threads on 2 CPUs
+and 64 connections (measured for the docs' MySQL page): two queries and a
+1.5 KB JSON answer 12,084 to 15,360 req/s (+27%), one query of one row
+29,554 to 32,052 (+8.7%).
+
+**What cannot be given back.** `mysqli_get_client_stats()`,
+`mysqli_get_connection_stats()` and `phpinfo()` show zeroes unless
+`php.ini` turns the statistics on.
+
 ## Tried and not kept
 
 | Change | Result | Branch |
@@ -3190,6 +3396,17 @@ out.
 | A pooled buffer of 64 KiB for a body without a length (step 44) | Not built: every request that waits for its body would still hold 64 KiB of the budget | – |
 | A fixed 1,024 idle fibers for a thread (step 46) | The same speed as the list that grows and gives back; a thread then keeps every stack of its largest burst for good | grow, then give back |
 | A floor of 0 or of 64 for the idle fibers (step 46) | About 3,000 req/s in a burst of 64 after a quiet time with every floor; 64 holds 25 MB of deep stacks at rest where 8 holds 3, and 0 saves those 3 for 21 more new fibers in that burst | 8 |
+| PHP's heaps on huge pages as well (`USE_ZEND_ALLOC_HUGE_PAGES=1`), on top of step 48 | Laravel -0.9% and -0.7%, Symfony -0.3% and -0.2%, plain +0.2% and -0.3%, for 2 to 4 MiB a thread | not kept (step 48) |
+| `zend.assertions=-1` as the server's default | One binary, the setting in `php.ini`, six pages: between 0.0% and +2.1%, inside the noise; these apps run almost no `assert()` | not kept |
+| PHP built with Clang 20 (the tail-call VM) instead of gcc -O3, checked again on top of steps 48 to 52 | Laravel -1.4% and -0.4%, Symfony 0.0% and +2.7%, plain -1.4% and -0.5% (4 rounds): no gain | not kept |
+| PHP built with Clang 20 and ThinLTO, checked again on top of steps 48 to 52 | 8 rounds: Laravel -1.8% and -1.5% with ranges that cross zero, Symfony -1.5% and +0.8%, plain -0.1% and -1.9%: under 2%, inside the noise | not kept |
+| PHP built with gcc and LTO, checked again on top of steps 48 to 52 | Slower: Laravel +2.5% and +0.7%, Symfony +0.8% and +5.6%, plain -0.4% and +1.8% | not kept |
+| The cycle collector off (`zend.enable_gc=0`), checked again on top of steps 48 to 52 | Between -1.1% and +1.2% on six pages: no gain | not kept |
+| Bigger JIT limits (trace and buffer sizes), checked again on top of steps 48 to 52 | Between -1.1% and -0.1% on six pages, ranges cross zero: no gain | not kept |
+| The JIT off, checked again on top of steps 48 to 52 | A loss now: Symfony hello +24.5% CPU and posts +7.4%, plain +3.1% and +6.8%, Laravel hello +7.1% (the Laravel row -2.5%). The JIT stays on | not kept |
+| Each PHP thread pinned to one CPU of the server's (`CAIRO_PIN_THREADS=1`, a patch for measuring only), on top of steps 48 to 52 | On the laptop (i7-8565U, static binary), 4 threads on 2 cores, 64 connections, 6 rounds, CPU per request: Laravel hello +0.7%, Laravel row -0.3%, Symfony hello -4.6%, Symfony posts -0.0%, plain hello -0.3%, plain row +0.8%. A gain on the Symfony hello alone, inside the noise elsewhere | measurement only |
+| A static binary on glibc (`Dockerfile.gnu`) instead of musl, on top of steps 48 to 52 | On the laptop, 6 rounds, CPU per request: Laravel hello +0.1%, Laravel row +1.0%, Symfony hello -3.2%, Symfony posts +0.1%, plain hello +0.3%, plain row -0.8%; the Symfony page with a query had 2.1% fewer requests per second | measurement only |
+| The binary's own code on huge pages | On the laptop no page of the static binary's code was a huge page (`FilePmdMapped` 0 in every run); nothing to measure without a change | not built |
 
 ## Where the time goes now
 

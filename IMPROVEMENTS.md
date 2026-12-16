@@ -3741,6 +3741,14 @@ at PHP's next place for an interrupt, up to 64 times in a row, until the
 fiber is back in code that PHP code called. Where a fiber may give way is
 unchanged.
 
+From PHP 8.4. PHP 8.3 looks at the interrupt flag again as the interrupt
+function returns, before an opcode has run (`zend_interrupt_helper` ends
+in `ZEND_VM_ENTER()`; 8.4 goes on without that look), so each of the 64
+asks came back at the same place and the slice was not ended: CI showed
+it, 23 stretches of 9 ms where the test wants 2 ms. There the watcher asks
+again every millisecond, which had stretches of 10 to 15 ms with slices of
+8, against 14 to 24 ms with step 54 alone.
+
 **Options.** The watcher asks again sooner (every millisecond, or every
 250 µs): the slice still ends only when an ask happens to come between two
 calls, and a long sort would wake the watcher all along. A hook where the

@@ -3890,3 +3890,60 @@ Before step 19, on the laptop with one PHP thread, hello cost about 65 µs:
 about 17 µs in PHP and about 48 µs in Go, of which plain net/http is about
 25 µs. Swoole spends about 33 µs in total: its HTTP server is C on the same
 thread as PHP.
+
+## 56. A route that Go or Rust answers, with no PHP
+
+https://github.com/cairophp/cairo/pull/199
+
+**Why.** A native function (steps 37 and 38) makes the work of a route
+cheap, but the request still pays for a PHP thread and, in a framework
+app, for the framework around the controller: on this laptop Laravel's two
+chirps routes cost 955 µs of CPU a request with their queries moved into a
+Go function that the controller calls. A route whose answer needs nothing
+of PHP can leave PHP out.
+
+**The change.** A handler compiled into the binary answers the route on
+Go's HTTP server: a plain `net/http` handler registered with
+`cairo.Route()`, or a Rust function on the `http` crate's types
+(`route` in `cairo::module!`). `server.php` names it with its language,
+`new GoRoute('chirps.feed')` or `new RustRoute('chirps.show')`, and the
+server checks the name and the language against the binary before it
+listens. Cairo's middleware, metrics, traces, timeout and `compress()`
+run around it; no PHP thread is taken. A Laravel app declares such routes
+in `routes/cairo.php` and a Symfony app in `config/cairo.php`.
+
+**Options.** A PHP closure that calls the native function (what could be
+written before): the request still crosses to a PHP thread and back, and
+nothing says which language answers. One class for both languages
+(`NativeRoute`): a reader of `server.php` cannot tell Go from Rust, and
+the server could not refuse a name of the other language. A Rust route
+that streams its body: the request crosses to the library in one piece,
+so the server reads the body first, within what it holds of bodies for
+PHP.
+
+**Measured** (the laptop, the chirps API of the Laravel benchmark app,
+MySQL on the same machine, each server alone on one CPU, k6 with 64
+clients in a closed loop for 20 s after 400 warm-up requests, CPU of the
+server process for a request; the mix is the benchmark's own, of the feed
+and one chirp; Cairo in fiber mode through the Octane driver, 4 workers
+with 8 requests in flight each; two to three rounds, the clean ones only,
+because the laptop was not idle):
+
+| | Mix | Feed | One chirp |
+|---|---:|---:|---:|
+| Laravel on Cairo, Eloquent (through Octane) | about 7,800 µs | | |
+| Laravel Go 0.1.1 | 559 to 560 µs | 625 µs | 263 µs |
+| Laravel Rust 0.1.0 | 461 to 492 µs | 502 µs | 261 µs |
+| Rust routes beside Laravel on Cairo | 326 to 335 µs | 361 µs | 153 µs |
+| Go routes beside Laravel on Cairo | 288 to 353 µs | 332 µs | 128 µs |
+
+The twelve test requests give the same JSON, status and headers as
+Laravel's own routes. Requests a second are left out for the two native
+rows: MySQL was at its limit there (94 to 116% of its core in the mix,
+with the server at 74 to 84% of its own), so they are MySQL's number.
+Two things favour the native rows and are not the route's doing: they
+send each query as text in one round trip where Laravel's PDO prepares
+and executes, and these two routes need no middleware of Laravel's. The
+Rust rows cost MySQL more for a request than Go's (318 against 229 µs for
+one chirp), which was not looked into, and the Rust server held 290 MiB
+against 160 MiB.

@@ -3649,6 +3649,150 @@ test of 300 sleeping tasks counted on that and failed in 1 request of 150
 with slices of 1 ms; its route now notes the order they went to sleep
 in).
 
+## 54. A request that had a whole slice goes on with shorter ones
+
+https://github.com/cairophp/cairo/pull/196
+
+**Root cause first.** With every slice the same length, a request that
+computes and the requests that wait share a thread turn by turn: the heavy
+one has a slice, the others have their turn, which is short, and the heavy
+one has the next slice. A light request needs two turns (it begins, and it
+answers after its wait), and with more requests that compute than threads
+each turn waits behind a slice of each of them. Three connections on a
+page of 200 ms of PHP, 2 CPUs and 2 PHP threads, 32 connections on a page
+that waits 2 ms: its 90th percentile was 91 to 104 ms with slices of 5 ms.
+
+**The change.** A fiber that had a whole slice, gave way and goes on has a
+quarter of a slice from then on until it waits (a millisecond at least):
+it has shown that it computes. The first slice stays whole, so a request
+that computes for less than a slice is switched no more often than before.
+No timer tells of such a slice, which can be less than a tick of the
+kernel's: the watcher goes on looking at a thread while a fiber that it
+made give way waits to go on or has gone on, and looks again within a
+short slice of asking.
+
+**Options.** Every slice shorter (the default at 1 or 2 ms): switches the
+ordinary requests of an app that compute for a few milliseconds, which
+step 53 measured as a cost. Half, a quarter or a tenth of a slice for the
+fiber that goes on, measured in the prototype with slices of 10 ms and
+three heavy connections: 24,600, 40,100 and 48,700 answers of the light
+page in 8 s, where every slice the same had 8,700. A quarter: a heavy
+request waits behind the others for a whole slice at the most whatever its
+own slice is, so it keeps a fifth of its thread at the least, where a
+tenth leaves it a tenth for a fifth more answers.
+
+**Measured** (a cloud VM with 4 CPUs, the server on 2 of them with 2 PHP
+threads, PHP 8.6, 8 s, two rounds; the heavy page does a fixed amount of
+work, about 200 ms alone):
+
+| Three heavy connections | Light page, answers | p90 | p99 | One heavy request |
+|---|---:|---:|---:|---:|
+| Every slice 5 ms | 12,293 to 13,854 | 91 to 104 ms | 155 to 185 ms | 305 to 343 ms |
+| Shorter after a whole one | 47,461 to 49,278 | 7.9 to 8.1 ms | 12.8 to 13.3 ms | 333 to 436 ms |
+| Go's net/http | 9,548 to 9,928 | 40 to 41 ms | 60 to 63 ms | 346 to 366 ms |
+
+| One heavy connection | Light page, answers | p90 | p99 | One heavy request |
+|---|---:|---:|---:|---:|
+| Every slice 5 ms | 59,336 to 65,318 | 5.7 to 7.1 ms | 14 to 24 ms | 208 to 224 ms |
+| Shorter after a whole one | 63,414 to 68,432 | 5.2 to 6.1 ms | 10 to 13 ms | 212 to 219 ms |
+| Go's net/http | 71,546 to 76,136 | 4.3 to 5.0 ms | 8 to 21 ms | 205 to 224 ms |
+
+**A first version gained nothing**, and why: after it asked a fiber, the
+watcher looked again a whole slice later. The fiber gave way, the thread's
+light requests had their turn in well under a millisecond, the fiber went
+on, and nobody looked at it before its shorter slice was long over (three
+heavy connections: 18,159 answers, p90 61 ms). It looks again within a
+short slice now.
+
+**The same on a laptop** (kernel tick 1 ms, the server on 2 CPUs with 2
+PHP threads, 8 s, two rounds; the heavy page is a fixed amount of work,
+about 205 ms alone). Beside three heavy connections:
+
+| | Light requests | p90 | p99 | Heavy requests done |
+|---|---|---|---|---|
+| Step 53 | 13,828 to 18,632 | 93 to 99 ms | 175 to 189 ms | 33 to 49 |
+| This step | 50,015 to 50,840 | 7.3 to 7.5 ms | 10.2 to 10.9 ms | 52 to 59 |
+| Go's net/http | 9,249 to 9,341 | 46 to 49 ms | 71 to 75 ms | 37 to 57 |
+
+Beside one heavy connection nothing moves that the run can tell: 83,164
+to 83,232 light requests and a p99 of 7.9 ms before, 83,606 and 5.8 ms
+with it in the round that other work on the laptop left alone (Go: 88,998
+to 90,429, p99 4.7 to 5.4 ms).
+
+## 55. A slice that is over inside a callback ends when it has returned
+
+https://github.com/cairophp/cairo/pull/197
+
+**Root cause first.** A fiber gives way only where nothing but PHP code
+that PHP code called is on its stack (step 53), so an ask that finds it
+inside `__get()`, which PHP's C code calls, is refused. The refused ask
+was dropped, and the watcher asked again a millisecond later, then after
+2, 4 and 5 ms. A loop that reads its rows through `__get()`, as a model's
+attributes are read, spends nearly all its time in there, so each ask
+found it inside again as likely as not: with slices of 8 ms such a request
+kept its thread for 20 to 90 ms at a time. The same was seen in CI on the
+test of a shared object, where 280 of 311 asks in 300 ms were refused
+inside `__get()`, 111 of them the thread's own ask after the call before.
+
+**The change.** The core tells the two refusals apart
+(`CAIRO_GIVES_WAY_AFTER_RETURN`: nothing is in the way but C code that
+called the PHP code which runs), and there the thread asks itself again
+at PHP's next place for an interrupt, up to 64 times in a row, until the
+fiber is back in code that PHP code called. Where a fiber may give way is
+unchanged.
+
+**Options.** The watcher asks again sooner (every millisecond, or every
+250 µs): the slice still ends only when an ask happens to come between two
+calls, and a long sort would wake the watcher all along. A hook where the
+callback returns (an observer of function ends): PHP then observes every
+call of every request. The thread asks itself again without a bound: code
+that the JIT compiled can take the interrupt at one opcode again and
+again (step 53), which the bound ends after 64.
+
+**Measured** (the same VM and set-up; the heavy page reads 3 columns of
+50 rows through `__get()` again and again, 43 ms alone, one connection;
+two rounds):
+
+| | Light page, answers in 8 s | p90 | p99 | One heavy request |
+|---|---:|---:|---:|---:|
+| Step 53 | 47,794 to 48,130 | 40 ms | 81 to 82 ms | 45 ms |
+| With step 54 | 53,441 to 53,590 | 30 to 31 ms | 63 to 68 ms | 46 to 47 ms |
+| With this too | 70,747 to 72,353 | 5.2 to 5.3 ms | 10.9 to 11.3 ms | 49 to 50 ms |
+
+Three connections on that page, twice as long: 5,720 answers and a p90 of
+110 ms with step 54 alone, 45,890 and 8.7 ms with this. What it costs
+where the ask is carried and never taken: a `usort()` of 300,000 numbers
+with a comparison in PHP took 247 to 284 ms without it and 256 to 326 ms
+with it, five runs twice each, which is the noise of that VM.
+
+**The same on a laptop** (as in step 54; the heavy page reads rows through
+`__get()`, 44 ms alone). Beside one such connection, two rounds:
+
+| | Light requests | p90 | p99 | Heavy requests done |
+|---|---|---|---|---|
+| Step 53 | 54,464 to 57,306 | 40 to 41 ms | 86 to 88 ms | 179 to 186 |
+| Step 54 | 58,791 to 59,745 | 32 to 35 ms | 70 to 72 ms | 177 to 179 |
+| This step | 55,926 to 62,989 | 6.2 to 7.0 ms | 10.7 to 11.9 ms | 92 to 115 |
+
+Beside three: 2,338 light requests and a p99 of 294 ms with step 53, 4,925
+and 204 ms with step 54, 45,156 and 52 ms with this. The heavy page pays
+for it: it is done 35 to 50% fewer times, because it has its share of the
+thread now where it had the thread.
+
+**What both steps cost a server with no such request**, on that laptop:
+the two steps against step 53, two servers side by side, both seat orders,
+net of the seats (CPU of the server for each request, requests a second).
+
+| Page | 4 threads on 2 cores | 1 thread for each CPU |
+|---|---|---|
+| Laravel hello | +0.6%, -0.6% | +0.7%, -0.8% |
+| Laravel, one row | -0.1%, +0.1% | +0.3%, -0.4% |
+| Symfony, a list | -1.3%, +1.2% | -0.4%, +0.4% |
+| Laravel, a list | -0.6%, +0.2% | -0.6%, +1.9% |
+
+The rounds differ by about 1.5% either way, so that is nothing: these
+pages never have a whole slice, and the new code does not run for them.
+
 ## Tried and not kept
 
 | Change | Result | Branch |

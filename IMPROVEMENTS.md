@@ -3333,6 +3333,322 @@ and 64 connections (measured for the docs' MySQL page): two queries and a
 `mysqli_get_connection_stats()` and `phpinfo()` show zeroes unless
 `php.ini` turns the statistics on.
 
+## 53. A request that computes gives way at the end of its time slice
+
+[cairophp/cairo#194](https://github.com/cairophp/cairo/pull/194), [cairophp/laravel#27](https://github.com/cairophp/laravel/pull/27).
+
+**Root cause first.** Fibers do not interrupt one another, and a fiber
+stays on its thread. A request that computes has its PHP thread until it
+waits, and every request that had begun on that thread waits with it.
+Dispatch already sent new requests past a thread that one fiber had kept
+for 5 ms (`stuckAfter`), but the requests that were there stayed. Go has
+no such case: its scheduler takes a goroutine off its thread after 10 ms
+and moves the others to another thread. On v0.17.0, 2 CPUs and 2 PHP
+threads, 32 connections on a page that waits 2 ms beside one connection
+that asks for 200 ms of PHP again and again: the page's 90th percentile
+was 184 to 197 ms where Go's server has 3.7 to 3.8, and it was answered
+half as often.
+
+**The change.** Time slices, 5 ms by default and on with nothing to set
+(`App::timeSlice()`, `cairo serve --time-slice`, `CAIRO_TIME_SLICE`; 0
+turns them off; fiber mode only). A watcher looks at the threads that run
+PHP and asks the fiber that has computed for a whole slice, in CPU time.
+The thread answers at the VM's interrupt: a fiber gives way only where
+nothing but its own PHP code is under way (every function on its stack
+was called by PHP code, no class is being loaded, no output handler runs,
+no error handler is on that it set in this turn), parks behind the
+thread's other fibers, and goes on when a turn of the loop found nothing
+else to run. `Cairo\keepTurn()` keeps a fiber's turn until its next wait,
+for the few statements that read a value the thread's requests share and
+write it back; the Laravel package's Redis connection needed it (a client
+handed over through a property that the tasks of a request share).
+
+How the fiber is asked, the options: a watcher beside the threads and
+PHP's own interrupt (kept: PHP takes the interrupt at a jump, as a
+function begins and after a call, and nothing is added to the code that
+runs); a timer signal for each thread (a signal interrupts the system
+calls of every extension on that thread, and a mask would be inherited by
+the processes an app starts); `declare(ticks)` (every file of an app
+would have to say it, and all its code would be slower); a count of
+opcodes in the engine (a patch of PHP).
+
+What the watcher is and what it counts, the options. (1) Built first: a
+goroutine with a timer, as the blocking detector is, that counted a slice
+by the clock. It cost an ordinary app, which the first measurement (three
+plain pages, each server alone on two CPUs) did not show and two servers
+side by side on one CPU did: a Laravel request cost 1.9 to 6.0% more CPU
+with slices on (the table of the costs below), and 2.2 to 2.6% on a
+laptop. Two causes. Time on the clock is not time computed: a thread that
+the system keeps off its CPU, or that one call holds, looked like one
+that had computed for a slice. One server alone on a CPU asked 589 times
+for 3,456 requests and 140 of them gave way; with a second server on the
+same CPU it asked 2,739 times for 1,430 requests and 612 gave way, 43% of
+them for nothing. And the timer itself: a Go timer that fires every few
+milliseconds wakes Go's monitor thread, which wakes again for each call
+into C and then polls every 20 µs for a while. That was 7 thread switches
+for each look; the monitor thread went from 556 to 1,616 wake-ups a
+second and from 50 to 240 ms of CPU in 10 s, and the voluntary thread
+switches of a request from 8 to 19. (2) The goroutine with the CPU time
+of the thread, read of the thread's CPU clock: the asks fell from 230 a
+second to 6 and the cost stayed (+2.9, +4.2, +6.1%), because the looks
+were the cost and not the asks. (3) The looks further apart: a slice
+then ends late by as much, and each look that is left costs the same.
+(4) The thread reads its own CPU clock as it resumes a fiber: a system
+call for every resume, in the core's hot path. (5) A CPU timer of each
+thread, with its signal to the thread itself: a signal on a PHP thread,
+which is the option above (the timers kept below signal the watcher's
+thread, where the signal is waited for and no handler runs). (6) The PHP
+threads look at one another from their loops: nobody looks when every
+thread computes, or where there is one thread. (7) A thread in C that
+sleeps on a condition variable until the next slice can end, with a slice
+by the clock: one wake-up for each look, and the timer's cost is gone,
+but a thread that waits for its CPU is still asked for nothing. Against
+(8) on two servers side by side on one CPU, 4 rounds, a Laravel request
+cost +2.5% (0.0 to +5.0), +1.3% (+0.9 to +1.9) and +1.6% (+0.5 to +2.7)
+more CPU by the clock. (8) Kept: that thread, reading the CPU clock of
+each request thread that runs PHP, so a thread that waits for a CPU or
+sits in a call is not asked. The core exports one function for it
+(`cairo_thread_runs_since()`: what `EachBusyThread` tells in Go). (9)
+That thread with the clock for a fiber that computed three quarters of
+it, to have the clock's slice where a thread computes and (8)'s cost
+where it does not: the cost was (8)'s (+0.2%, +0.9% and +1.6%, 8 rounds)
+and beside a heavy request the three rules answered alike (the third
+table of the gain), so it is a rule more for nothing that was measured.
+
+What dispatch does with a thread whose fiber gives way and computes on,
+the options. Such a thread visits its loop at every slice, so it looked
+free. (1) A rule of its own: new requests kept off a thread for three
+slices from when a fiber was asked. Built first, and it cost a real app:
+it also kept them off a thread that one blocking call had held and that
+was free again, and a Laravel app with its sessions in SQLite answered
+11% fewer requests (4,967 against 5,581 in 10 s, 4 rounds). (2) That rule
+only for a fiber that had used half a slice of CPU time since it went on:
+the Laravel app -0.8%, but new requests were kept off only 15 ms into a
+heavy request (the page's 90th percentile 4.8 to 5.5 ms), and a CPU clock
+was read at each slice's end. (3) No sleeping thread is passed over: one
+line, and the Laravel app still -4%. (4) Kept: the mailbox says since
+when the fiber that runs computes, carried across its give-way waits
+(`kept`), so the rule that was there for a thread one fiber keeps applies
+to it, for as long as that fiber runs and no longer. Nothing new is
+exported, and the table below is better than with (1), which had 75,000
+to 84,000 answers and a 90th percentile of 4.2 to 4.8 ms.
+
+Who asks again where a fiber cannot give way at the interrupt but can a
+few opcodes on (as an internal function returns, before an argument is
+stored), the options. PHP takes an interrupt only when one is asked for.
+(1) Built first: the thread asks again itself in both places. It hung a
+request. Before an argument PHP goes on through the handler of the opcode
+that is next, and where that opcode begins a trace of the JIT which
+leaves at its first guard, PHP looks at the flag again before the opcode
+has run (`zend_jit_trace_exit()` hands such an exit to a stub that takes
+a pending interrupt and then jumps to the trace again), so the interrupt
+was taken at that opcode for ever. A Laravel request went round in its
+container (`$concrete($this, $this->getLastParameterOverride())`: the
+trace that begins after the inner call is made for one closure and left
+for every other) until its deadline of 30 s, in about one of three runs
+of one test of cairophp/laravel with slices of 1 ms, and nothing kept it
+from happening with slices of 5 ms. (2) The watcher asks again in both
+places: safe as well, and one answer less in the core, but the time of a
+request can be nearly all inside calls of internal functions, and the
+watcher's second ask comes a slice later. Beside the heavy request of the
+tables below, whose time is `md5()`, four rotated rounds against (5):
+75,126 to 76,847 answers against 83,148 to 84,810, a 90th percentile of
+7.8 to 11.0 ms against 3.7 to 3.9, and a 99th of 76 to 92 ms against 8.1
+to 9.2. (3) The thread asks again unless it asked at the same opcode last
+time: state of each thread for what the frame at the top already tells,
+and one round at the same opcode would still be made. (4) The thread asks
+again a number of times at most: a number with no reason behind it. (5)
+Kept: the thread asks again itself only as an internal function returns,
+where PHP called the interrupt from the opcode that made the call and
+goes on with it whatever the interrupt did, and before an argument the
+watcher asks, at its next look. `TestTimeSliceInCompiledCode` is the
+container's code in twenty lines of the example (`/builds`), with every
+exit of a trace kept young: it answers 504 on (1) every time.
+
+**The gain.** Cloud VM (4 vCPUs, the server on 2 of them, 2 PHP threads,
+PHP 8.6, the JIT off in this build), the test above for 8 s, three rounds
+in rotated order; the page that waits:
+
+| | Answers in 8 s | 90th percentile | 99th percentile |
+|---|---|---|---|
+| Cairo, slices off (as v0.17.0) | 46,618 to 48,436 | 183.96 to 197.35 ms | 374.94 to 383.86 ms |
+| Cairo, slices of 5 ms | 81,409 to 84,581 | 3.91 to 4.23 ms | 7.86 to 9.89 ms |
+| Go's `net/http`, the same pages | 84,514 to 86,313 | 3.69 to 3.80 ms | 5.94 to 6.25 ms |
+
+The heavy page was answered 44 or 45 times in every run of all three: it
+is not slowed. Other lengths, the median of the three rounds:
+
+| Slice | Answers in 8 s | 90th percentile | 99th percentile |
+|---|---|---|---|
+| 1 ms | 86,341 | 3.73 ms | 5.85 ms |
+| 2 ms | 85,374 | 3.83 ms | 6.32 ms |
+| 5 ms | 81,444 | 4.04 ms | 8.61 ms |
+| 10 ms | 75,370 | 4.69 ms | 17.52 ms |
+| 20 ms | 78,475 | 5.17 ms | 37.55 ms |
+
+The default is 5 ms although 1 and 2 ms have the better 99th percentile:
+a request of an ordinary app computes for less than 5 ms between two
+waits, so it is never switched, and the watcher looks about once a slice,
+so a shorter slice has it look more often. The first version and the one
+that was kept, side by side in four rotated rounds of the same test:
+80,623 to 89,854 answers against 81,323 to 85,074 (90th percentile 3.45
+to 4.33 ms against 3.80 to 4.26; Go 86,502 to 90,110 and 3.44 to 3.62):
+the same within what this VM resolves.
+
+What a slice counts, options (7), (8) and (9) in one binary, six rotated
+rounds of the same test (the VM was less quiet than for the tables
+above):
+
+| What a slice counts | Answers in 8 s, mean (range) | 90th percentile | 99th percentile |
+|---|---|---|---|
+| CPU time (kept) | 80,490 (76,141 to 85,912) | 3.76 to 4.43 ms | 8.16 to 9.55 ms |
+| The clock | 81,651 (76,202 to 85,755) | 3.71 to 4.53 ms | 8.07 to 9.64 ms |
+| The clock, for a fiber that computed three quarters of it | 80,992 (73,073 to 85,169) | 3.78 to 4.94 ms | 7.93 to 9.46 ms |
+| Go's `net/http`, the same pages | 85,495 (84,574 to 86,326) | 3.60 to 3.71 ms | 5.52 to 6.09 ms |
+
+The ranges lie on one another: this test does not tell the three apart.
+Four earlier rounds of (7) against (8) had the clock 3% ahead (87,671
+answers against 84,815), which these six did not repeat (1.4%, inside the
+ranges).
+
+**The cost.** The same VM. Two servers side by side on ONE CPU, one with
+slices and one with `CAIRO_TIME_SLICE=0`, 2 PHP threads each, wrk on
+another CPU, a Laravel app through Octane with MySQL, rounds of 10 s.
+CPU for a request with slices against without, and the range of
+the rounds, for the three versions of the watcher:
+
+| Laravel page | A goroutine with a timer, a slice by the clock (4 rounds) | That goroutine with CPU time (4 rounds) | A thread in C with CPU time, kept (8 rounds) |
+|---|---|---|---|
+| Hello | +1.9% (0.0 to +5.4) | +2.9% (+1.1 to +5.9) | +1.6% (-1.1 to +4.0) |
+| One row from MySQL | +5.9% (+3.6 to +8.4) | +4.2% (+2.3 to +6.3) | +0.8% (-2.3 to +2.7) |
+| A list of 50 rows | +6.0% (+5.4 to +6.4) | +6.1% (+4.4 to +7.6) | +1.4% (-0.6 to +2.5) |
+
+What is left is the watcher. One server alone on one CPU under the list
+page: 238 looks a second, 0.47% of the CPU (20 µs a look). With the
+goroutine's timer, Go's monitor thread alone had 1,876 wake-ups a second
+and 2.5% of the CPU, against 991 a second with the thread in C, which is
+what it has with no slices. An idle server: 50 looks a second and 0.17%
+of a CPU (the whole server 0.24%, and 0.02% without slices). The looks
+follow the slice and not the requests: the next one is when the first
+fiber that runs can have had its slice. Nearly all of a look is the
+thread's sleep and wake-up, which this VM makes expensive: a timed wait
+of 1 ms that nothing wakes costs 24 µs of CPU here, where reading another
+thread's CPU clock costs 0.2 µs. So about 1% is left in the table above,
+where a server has half a CPU: the watcher's half percent of one CPU.
+
+With no heavy request, CPU per request with slices on against off, three
+rounds each (each server alone on two CPUs):
+
+| Page | Slices of 5 ms | Slices off |
+|---|---|---|
+| Hello | 46.8, 41.7, 43.6 µs | 42.5, 47.7, 40.5 µs |
+| 1 ms of PHP | 1,090, 1,090, 1,085 µs | 1,117, 1,105, 1,088 µs |
+| A wait of 2 ms | 83.2, 79.1, 75.8 µs | 86.5, 76.3, 83.6 µs |
+
+The Laravel app above whose database calls block its thread (SQLite
+sessions, debug mode, 8 connections on 2 threads), 8 rounds of 10 s in
+alternating order:
+
+5,258 answers in 10 s with slices against 5,325 without (-1.3%). The
+first round with slices was cold (4,238 answers); the other seven have
+5,404 against 5,283 (+2.3%). No difference that this machine can tell.
+
+**The watcher without its looks.** The half percent above is paid on a
+CPU, and where PHP threads outnumber the CPUs each look took a CPU that a
+PHP thread was waiting for. A laptop (i7-8565U, 4 cores and 8 threads,
+kernel tick 1 ms, the static binary, PHP 8.6), two servers side by side
+with 4 PHP threads each on 2 cores, 64 connections, each pair in both
+orders of the two seats (the seats of that test differ by 0.5 to 1.9% for
+two identical servers, so one order alone says nothing): slices of 5 ms
+cost a Laravel hello +1.6% CPU and a Symfony page +1.3%, with no fiber
+asked to give way in 10 s of either (counted). Slices of 10 ms cost
+nothing there and were the default for a night; that was making the cost
+rarer and not removing it, and it doubled the tail beside a heavy request
+(99th percentile 17 to 18 ms against 7 to 8), so it was not kept.
+
+Kept: the watcher does not look, it is told. Each request thread has a
+timer on its own CPU clock (`timer_create()`, with a signal that only the
+watcher's thread gets and waits for in `sigtimedwait()`: no handler, and
+no thread is interrupted), set as the loop switches to a fiber when it was
+last set more than half a slice before (0.3 µs a call, two a slice at
+most). The watcher sleeps until one ends, and from then until that thread
+sets its timer again or sleeps it looks at that thread as before. A timer
+on a CPU clock ends at a kernel tick, up to a tick late (a 5 ms timer
+ended at 8 ms on the VM, whose tick is 4 ms): it is set a tick short where
+that leaves three quarters of the slice, and a fiber that gave way and
+goes on gets one a tick short in any case. Weighed and not built: a timer
+on the clock or a timerfd (it ends for a thread that was kept off its CPU,
+which is the case of more threads than CPUs again, and has to be disarmed
+at every sleep), perf events (refused in containers), and a shorter CPU
+timer on a coarse tick (it would end for every page of a millisecond).
+
+The same laptop, the same two servers on 2 cores, slices on against off,
+three rounds in each order, and how often the watcher woke in 10 s of
+full load on a server alone:
+
+| Page | CPU for a request | Requests a second | Wake-ups in 10 s |
+|---|---|---|---|
+| Symfony, a list of posts (0.48 ms) | +0.1% | -0.7% | 0 |
+| Laravel, a list of 50 rows (3.2 ms) | +0.3% | -0.1% | about 12 |
+| Laravel, one row (1.6 ms) | +0.7% | -0.7% | 0 |
+| Laravel, hello (0.46 ms) | +1.3% | -1.3% | 0 |
+
+The hello's rounds ranged from +0.7 to +5.1% in one order and -1.0 to
++0.9% in the other, with nothing woken for it: three rounds do not tell
+that row from zero. With the servers on one CPU and 2 threads each, every
+page was within 1% either way. The light page beside heavy requests, the
+laptop, 32 connections for 8 s, the server on 2 CPUs with 2 PHP threads:
+
+| | One heavy connection: answers, 99th percentile, slowest | Three heavy connections: answers, 90th, 99th percentile |
+|---|---|---|
+| Timers (kept) | 89,261 to 90,379, 7.9 to 8.0 ms, 13 to 15 ms | 14,312 to 14,973, 70 to 71 ms, 118 to 129 ms |
+| A look every slice | 86,571 to 90,564, 7.5 to 8.4 ms, 25 to 27 ms | 13,282 to 16,091, 73 to 75 ms, 131 to 137 ms |
+| Slices off | 51,879 to 52,616, 381 to 386 ms, 402 to 404 ms | 548 to 594, 601 to 698 ms, 701 to 802 ms |
+| Go's `net/http` | 91,994 to 93,290, 4.6 to 5.0 ms, 8 to 13 ms | 12,750 to 12,776, 32 ms, 47 ms |
+
+That two-server test also makes a request look twice as expensive as it
+is, with slices or without: its servers run on CPUs that are the two
+threads of the same cores (a Laravel hello 860 to 900 µs there, 458 µs for
+the same binary and threads alone on its CPUs).
+
+**What cannot be given back.** A slice is no second CPU: the heavy
+request still has its thread's CPU, and the others get their turns in
+between. One call of a C function is not divided (`password_hash()`, a
+blocking driver), nor is the code inside the callback of one (`usort()`):
+the blocking detector still reports those. And the code between two waits
+no longer runs with no other request of its thread in between: code that
+counted on that for a static or an object the requests share (check, then
+write) can now be interleaved. `Cairo\keepTurn()`, state that is the
+request's own, or `--time-slice 0` are the ways out. On a kernel with a
+tick of 4 ms the first slice of a request can be up to 4 ms longer than
+it is set. Beside several heavy requests at once Go's slowest answers are
+still two to three times sooner (the table above): a fiber that had a
+whole slice gets a whole one again, where a shorter one for it measured
+40,000 answers against 8,700 in a prototype (candidate 79, not built). The 99th
+percentile stays behind Go's: a request that arrives behind a heavy one
+waits for the rest of a slice, where Go moves it to another thread. And a
+slice ends only where PHP looks for an interrupt, of which code that the
+JIT compiled has fewer: a loop whose traces hand over to one another in a
+ring (it only calls small methods that were compiled before it) has none
+but after its calls of internal functions, where no fiber gives way, so
+such a request keeps its thread while it is in there. Beside a second of
+that loop (`/builds` of the example, slices of 1 ms, one thread) 9 to 73
+light requests were answered with the JIT's defaults and 330 to 350 with
+the JIT off; a report over 2,000 rows, a callback for each row, a plain
+loop and a JSON round trip gave way as often with the JIT as without it
+(73 to 92 requests began beside 200 ms of each, either way). A fiber that
+gave way in line as an internal function returns, where no call follows,
+would end a slice in that loop too, and one that gave way before an
+argument with the argument's slot made safe first (as `interrupt_throw.c`
+does for an exception) would need no second ask there: candidate 78, not
+built. And the interrupt comes in whatever fiber runs: a task that
+`async()` starts runs at once, in the turn of the code that started it,
+so where that turn's slice ends inside the new task it is the task that
+gives way, and tasks need not begin in the order they were started (the
+test of 300 sleeping tasks counted on that and failed in 1 request of 150
+with slices of 1 ms; its route now notes the order they went to sleep
+in).
+
 ## Tried and not kept
 
 | Change | Result | Branch |
@@ -3407,6 +3723,15 @@ and 64 connections (measured for the docs' MySQL page): two queries and a
 | Each PHP thread pinned to one CPU of the server's (`CAIRO_PIN_THREADS=1`, a patch for measuring only), on top of steps 48 to 52 | On the laptop (i7-8565U, static binary), 4 threads on 2 cores, 64 connections, 6 rounds, CPU per request: Laravel hello +0.7%, Laravel row -0.3%, Symfony hello -4.6%, Symfony posts -0.0%, plain hello -0.3%, plain row +0.8%. A gain on the Symfony hello alone, inside the noise elsewhere | measurement only |
 | A static binary on glibc (`Dockerfile.gnu`) instead of musl, on top of steps 48 to 52 | On the laptop, 6 rounds, CPU per request: Laravel hello +0.1%, Laravel row +1.0%, Symfony hello -3.2%, Symfony posts +0.1%, plain hello +0.3%, plain row -0.8%; the Symfony page with a query had 2.1% fewer requests per second | measurement only |
 | The binary's own code on huge pages | On the laptop no page of the static binary's code was a huge page (`FilePmdMapped` 0 in every run); nothing to measure without a change | not built |
+| The watcher of the time slices as a goroutine with a timer (step 53) | Two servers side by side on one CPU: a Laravel request +1.9%, +5.9% and +6.0% CPU with slices on, and +2.9%, +4.2%, +6.1% with CPU time counted in the goroutine. The timer keeps Go's monitor thread awake: 7 thread switches for each look. A thread in C: +1.6%, +0.8%, +1.4%, ranges across zero | not kept |
+| A time slice counted by the clock instead of the thread's CPU time (step 53) | With the watcher in C, two servers on one CPU: a Laravel request +2.5%, +1.3% and +1.6% CPU against CPU time, no round below zero. A thread that waits for its CPU is asked to give way for nothing (43% of the requests in that setup). Beside a heavy request the page was answered as often either way (81,651 times against 80,490, six rounds, the ranges on one another) | not kept |
+| A time slice counted by the clock for a fiber that computed three quarters of it (step 53) | The cost of CPU time (+0.2%, +0.9%, +1.6% CPU for a Laravel request, 8 rounds) and beside a heavy request the same answers (80,992 against 80,490 for CPU time, six rounds): a rule more for nothing that was measured | not kept |
+| A slice's end that is taken more than 1 ms after it was asked is skipped, because the thread sat in one call of a C function meanwhile (step 53) | The Laravel app with blocking database calls: 3.2% behind slices off with it, 2.9% without, the same inside the noise | not kept |
+| The thread asks for the next interrupt itself wherever its fiber can give way a few opcodes on (step 53) | Before an argument, code that the JIT compiled took that interrupt at the same opcode again before the opcode had run: a Laravel request went round in its container until its deadline of 30 s, in about one of three runs of one test at slices of 1 ms. Kept: the thread asks only as an internal function returns, the watcher before an argument | not kept |
+| The watcher alone asks a fiber again that can give way a few opcodes on, also after a call of an internal function (step 53) | Beside a heavy request whose time is `md5()`, four rounds: the page was answered 75,126 to 76,847 times against 83,148 to 84,810, with a 90th percentile of 7.8 to 11.0 ms against 3.7 to 3.9 and a 99th of 76 to 92 ms against 8.1 to 9.2. The watcher's second ask comes a slice later, and lands after a call again | not kept |
+| The watcher of the time slices looks at the PHP threads once a slice, from a thread in C (step 53) | Where PHP threads outnumber the CPUs each look takes a CPU from one: a laptop, 4 PHP threads on 2 cores, both orders of the seats, a Laravel hello +1.6% CPU and a Symfony page +1.3% with no fiber asked | timers on the threads' CPU clocks, the watcher sleeps until one ends |
+| Slices of 10 ms by default, to halve those looks (step 53) | Nothing to measure in cost on the same laptop, but the cause stays, and beside a heavy request the 99th percentile is 17 to 18 ms against 7 to 8 | not kept: 5 ms, and the looks removed |
+| The request's goroutine runs PHP on its own Go thread, with no hand-over to a PHP thread (a harness of its own beside Cairo's way, 2026-12-15) | Cloud VM, the server on 2 CPUs: a hello 31.4 to 21.7 µs of CPU; nothing with each server on one CPU (the gain is the wake-up across CPUs), and nothing that can be measured on a page of 1 or 3 ms of PHP. PHP has no interface to move its state between threads: with it moved by hand the autoloader found no class on another thread and the first `preg_match()` ended the process. With an app for each Go thread instead, Go chooses how many copies there are (66 for 64 connections) and a fiber that waits must come back to its thread, which is the hand-over again | not built |
 
 ## Where the time goes now
 

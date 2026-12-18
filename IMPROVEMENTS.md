@@ -3955,3 +3955,90 @@ and executes, and these two routes need no middleware of Laravel's. The
 Rust rows cost MySQL more for a request than Go's (318 against 229 µs for
 one chirp), which was not looked into, and the Rust server held 290 MiB
 against 160 MiB.
+
+## 57. A new world costs what its requests change
+
+[cairophp/cairo#228](https://github.com/cairophp/cairo/pull/228)
+
+**Why.** A Laravel request in a world cost 25.6% more CPU than the same
+app with no worlds on Laravel hello, and 13.1% more on a page that reads
+a row (v0.18.0, laravel 0.5.0, cloud VM). A booted Laravel app has 1,851
+statics and kept properties, and a world that does not run kept a value
+for every one of them: each new world, one for each request, copied all
+of them in as declared values and freed all of them again, where a
+request changes a few dozen.
+
+**The change.** A world that does not run keeps only the values that are
+not the declared ones, each with the number of its slot. A value is the
+declared one when its type, its extra bits and all 8 bytes of it are the
+same. A new world starts with nothing. A switch still looks at every slot.
+
+**Options.** Keep every value (before). The prototype of 10 December did
+the same as this one but compared 32 of the 64 bits of a value, so an int
+that differs only above them was lost; it was judged then by rotated
+runs, which could not see a gain under 10%, and not kept. One world for
+every request is a bound (-9.3% hello, -6.7% row), not an option: it
+gives up the isolation.
+
+**Measured.** Two servers at the same time on one CPU, as in step 48,
+8 rounds, CPU per request with a 95% interval, this change against the
+same commit without it:
+
+| Machine | Laravel hello | Laravel, a page with a query | Symfony, plain PHP |
+|---|---|---|---|
+| Laptop (i7-8565U), static release builds | +0.6% [-1.9 .. +3.1] | users -1.2% [-1.9 .. -0.5] | -0.2 to +0.4% |
+| Cloud VM (Xeon 2.3 GHz, 4 vCPU), native builds | -6.2% [-9.8 .. -3.5], +7.3% req/s | one chirp -1.5% [-3.5 .. +0.2] | not run |
+
+The two machines differ by about three times on Laravel hello, and the
+cloud's number held when it was run again with the final code; why the
+machines differ is not known. The
+laptop's hello duel was its noisiest (two rounds of eight at +4% and
++6%, about -0.9% without them).
+
+On one thread, a new world with 30 values changed, made, run and freed
+(cloud VM, pinned, 3 rounds):
+
+| Statics | Before | After |
+|---:|---:|---:|
+| 300 | 2.9 µs | 2.6 µs |
+| 1,000 | 6.7 µs | 4.8 µs |
+| 3,000 | 15 µs | 11 µs |
+| 3,000, 300 changed | 27 µs | 24 µs |
+
+Entering and leaving a world that is used again costs the same.
+
+## 58. The framework's services that a warm request made stay
+
+[cairophp/laravel#34](https://github.com/cairophp/laravel/pull/34)
+
+**Why.** A trace of one Laravel hello in a world made 27 container builds
+and 4,069 calls, against 21 builds and 3,609 calls with no worlds: after
+the warm requests, `Warm::requests()` forgot every instance they made, so
+the response factory, the redirector, the route dispatchers, the
+maintenance mode manager, the exception handler and the Blade compiler
+were built again for every request.
+
+**The change.** Those seven stay, by a list, each only where it is the
+framework's own class and reaches nothing the warm requests made but the
+framework's own objects. With them the PHP work of a request in a world
+is that of the same app with no worlds (3,649 calls against 3,609).
+
+**Options.** A rule instead of a list (every service of the framework's
+whose objects do not reach the warm request): it kept Vite, whose list of
+assets to preload is one page's. Keep nothing (before).
+
+**Measured** (duels as in step 57, this change against cairophp/laravel
+d90b148, on the same binary):
+
+| Machine | Laravel hello | Laravel, a page with a query | Symfony, plain PHP |
+|---|---|---|---|
+| Laptop | -1.3% [-2.4 .. -0.2] | users -1.4% [-3.0 .. +0.3] | 0 |
+| Cloud VM, no warm paths | -4.9% [-7.6 .. -0.9], +5.2% req/s | one chirp -1.1% [-3.2 .. +1.7] | not run |
+| Cloud VM, warm paths `/api/hello` and `/api/v1/chirps/1` | -4.0% [-6.5 .. -1.4] | one chirp -0.5% [-2.3 .. +2.6] | not run |
+
+Steps 57 and 58 together against v0.18.0's way (main 6fb60f7 and
+laravel d90b148), on the laptop: Laravel hello -2.3% [-3.4 .. -1.3],
++3.1% req/s, 4.5 MB less memory; users -1.8% [-3.1 .. -0.5], +2.0%
+req/s; Symfony and plain PHP unchanged. The change in cairophp/laravel
+that forgets the warm requests' visitor, which this one is stacked on,
+measured nothing on any page.

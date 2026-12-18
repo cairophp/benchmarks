@@ -3955,3 +3955,82 @@ and executes, and these two routes need no middleware of Laravel's. The
 Rust rows cost MySQL more for a request than Go's (318 against 229 µs for
 one chirp), which was not looked into, and the Rust server held 290 MiB
 against 160 MiB.
+
+## 59. A build with PHP extensions compiles the extensions and links
+
+https://github.com/cairophp/cairo/pull/224,
+https://github.com/cairophp/cairo/pull/225 and
+https://github.com/cairophp/cli/pull/11
+
+**Why.** The static binary loads no extension (musl's static programs have
+no `dlopen`), so an app that needed one more had Cairo built again from
+its source with `Dockerfile.static` (`EXTRA_EXTENSIONS`,
+`PECL_EXTENSIONS`). The extensions' arguments came before the one step that
+built the C libraries and PHP, so a change in the list threw Docker's cache
+away, and `configure` with another extension changes `php_config.h`, which
+every file of PHP includes: each build compiled the libraries, all of PHP
+and Cairo again, 11 to 12 minutes on GitHub's runner, for extensions that
+compile in seconds.
+
+**The change.** The C libraries are a step of their own, before the
+extensions' arguments (#224): a new list builds PHP and Cairo again, and
+not the libraries. And the builder image, which has the libraries, PHP as
+a static library and Go's caches from a build of its own, compiles an
+app's extensions into a new binary (#225): each extension is built as PHP
+builds one of its own (phpize, configure, make) against the builder's PHP,
+with its `COMPILE_DL_` taken out, and linked whole after a check that no
+symbol is defined twice; the core adds the extensions' module entries
+through PHP's `php_register_internal_extensions_func`. No file of PHP and
+no Go package is compiled again: Go links. The sources come from
+`cairo.lock`, fetched and checked in one step and compiled in another with
+no network. The cairo CLI writes the pins (`cairo ext add`) and runs that
+build (`cairo build`).
+
+**Options.** PHP's build tree and ccache kept in an image: `configure`
+still runs and PHP links again, and the tree of each PHP and architecture
+is gigabytes. Only the libraries' own step (#224, kept for
+`Dockerfile.static`): a build is still PHP and Cairo, 7 to 8 minutes.
+Extensions as shared objects: the static binary cannot load them, which is
+what being static means; the glibc binary and the Debian image load them,
+and stay as they are.
+
+**Measured** (CI, GitHub's runners with 4 CPUs). Before: CI's
+`static-extensions` job, `Dockerfile.static` with APCu and shmop (amd64,
+musl, PHP 8.5.13), nothing cached, in two runs of the same day:
+
+| | Run 1 | Run 2 |
+|---|---:|---:|
+| The whole build | 10.7 min | 12.3 min |
+| of which the C libraries | 4.1 min | 4.7 min |
+| of which PHP | 5.3 min | 6.2 min |
+| of which Cairo (Go) | 1.1 min | 1.2 min |
+| With the libraries cached (#224), from the steps above | 6.7 min | 7.7 min |
+
+After: the `static` job's build of `test/testdata/ext` with the builder of
+the same PHP, libc and architecture, the image already there: shmop (PHP's
+own), PECL's mailparse, phpredis 6.4.0RC3 from PIE and a folder's
+extension. The time is the whole `docker build`: the sources fetched and
+checked in one step (5 to 7 s), then compiled, linked and checked with no
+network:
+
+| PHP | amd64, musl | arm64, musl | amd64, glibc | arm64, glibc |
+|---|---:|---:|---:|---:|
+| 8.3.37 | 40.3 s | 32.8 s | 27.8 s | 23.8 s |
+| 8.4.28 | 34.2 s | 24.9 s | 26.1 s | 22.3 s |
+| 8.5.13 | 33.6 s | 30.8 s | 25.5 s | 24.3 s |
+| 8.6.0 | 43.2 s | 34.6 s | 24.4 s | 25.7 s |
+
+On amd64 with musl and PHP 8.5.13, the static binary with four extensions
+took 34 s where one with two extensions took 11 to 12 minutes. The
+extensions themselves compile in 12 to 16 s (phpredis is about half of
+it); the rest is the link and its checks (`php -m`, `php --ri` and a
+server on 4 threads), 3 to 4 s for glibc and 10 to 20 s for musl, whose
+binary links every library in.
+
+What a build with the builder does not count: the builder image, which
+`cairo build` pulls the first time for a version of Cairo and of PHP
+(about 950 MB compressed for 0.17 with PHP 8.6), and the Docker step that
+copies the pins and the app's extension folders, which took no measurable
+time. A build after a change of the list takes the same time again: every
+source is fetched and compiled for each build, so nothing of an older
+build can end up in the binary.

@@ -4121,3 +4121,59 @@ copies the pins and the app's extension folders, which took no measurable
 time. A build after a change of the list takes the same time again: every
 source is fetched and compiled for each build, so nothing of an older
 build can end up in the binary.
+
+## 60. Cairo's code on huge pages
+
+[cairophp/cairo#232](https://github.com/cairophp/cairo/pull/232)
+
+**Why.** v0.18.0 took 2.1% more CPU than v0.17.0 on Laravel hello on the
+laptop, and the commit that cost it added tens of nanoseconds of work to a
+request: what it changed was where the code is. The CPU's counters showed
+why that costs so much: 8 to 9% of a Laravel request's user cycles waited
+for the addresses of the binary's own code, which a request runs through
+on 280 to 575 pages of 4 KiB, where the i7-8565U keeps the addresses of
+128, and padding the code by 8.8 KB cost the same 2.3%.
+
+**The change.** As `cairo serve` starts, before Go starts a thread, a
+constructor in C copies the code that requests run, the binary's and
+`libphp.so`'s where PHP is a library of its own, into anonymous memory
+that the kernel puts on pages of 2 MiB, and puts the copy in the code's
+place (`mremap()`). Not for `cairo php`, nor with `--huge-pages=false` or
+`CAIRO_HUGE_PAGES=off`, nor where the kernel maps the file's code on huge
+pages already. Whatever fails, the code is where it was, as it was or as
+an exact copy of it.
+
+**Options.** `MADV_COLLAPSE` of the file's own code, which costs no
+memory: the kernel refuses it (EINVAL) unless it was built with
+`CONFIG_READ_ONLY_THP_FOR_FS`, which neither kernel measured was. The same
+copy made from Go once the server runs: Go's threads would run code that
+is gone for a moment. Leave it to the kernel: one whose cache holds large
+folios maps a binary that was just written on huge pages (the cloud VM's
+6.18 on ext4), but not the same file once its cache was dropped, and the
+laptop's never did. Build flags that keep the code's layout stable
+(aligned functions): they keep a change from costing what a move costs,
+and leave the stalls as they are.
+
+**Measured.** Two servers at the same time on one CPU, as in step 48,
+8 rounds, CPU per request with a 95% interval, this change against the
+same commit without it, both at the default settings (opcache's memory on
+huge pages on both sides):
+
+| Machine | Laravel hello | Laravel, a page with a query | Symfony hello | Symfony posts | Plain hello | Plain, a query |
+|---|---|---|---|---|---|---|
+| Laptop (i7-8565U), static release builds | -3.6% [-6.0 .. -1.1], +4.1% req/s | users -2.4% [-3.9 .. -0.9] | -3.1% [-4.0 .. -2.3] | -2.5% [-3.1 .. -1.9] | -1.3% [-1.9 .. -0.8] | -2.3% [-2.6 .. -2.1] |
+| Cloud VM (Xeon 2.3 GHz), native builds (PHP in `libphp.so`, moved too), file caches dropped | -1.5% [-3.3 .. +1.3], +1.5% req/s | one chirp -1.3% [-3.2 .. +0.7] | -2.3% [-5.8 .. +0.9], +1.9% req/s | not run | -1.7% [-2.5 .. -0.8] | not run |
+
+On the laptop the moved code was 28 MiB, all of it on huge pages in every
+round, and each server had 26 to 29 MB more anonymous memory and 9 to 12
+MB more RSS (the file's pages that it ran its code from were counted in
+its RSS before). A start from files whose cache was dropped took the same
+time (medians of 10: Laravel 543 ms before, 540 after; plain PHP 194.5 ms
+and 196). With `CAIRO_HUGE_PAGES=off` on both sides the change costs
+nothing: Laravel hello -0.4% [-1.0 .. +0.2] (6 rounds).
+
+On the cloud VM a binary that was just built had its code on huge pages of
+its file already (the kernel's own), and the same duel then measured no
+clear difference: the server leaves such code where it is. The numbers above are
+from servers whose binaries' caches were dropped first, which is what a
+binary that was installed some time ago looks like.

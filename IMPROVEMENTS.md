@@ -4177,3 +4177,63 @@ its file already (the kernel's own), and the same duel then measured no
 clear difference: the server leaves such code where it is. The numbers above are
 from servers whose binaries' caches were dropped first, which is what a
 binary that was installed some time ago looks like.
+
+## 61. A time slice ends in a loop that the JIT compiled in pieces
+
+[cairophp/cairo#261](https://github.com/cairophp/cairo/pull/261)
+
+**Why.** Step 55 left one kind of request that a time slice could not
+end: a loop that the JIT compiled as traces which hand over to one another
+in a ring (a loop that calls methods which were compiled before it). PHP
+takes the end of a slice at a jump, as a function begins and after a call,
+and such a ring has none of the first two. Its one place is where a
+function of PHP's own returns, and there no fiber gave way: the answer
+was to ask for the interrupt again, which PHP then took at the same place.
+A request in such a loop kept its thread until the loop was done, and
+every request that had begun on that thread waited for it.
+
+**The change.** From PHP 8.4 the interrupt after an internal function is
+taken inside the opcode of the call, by the interpreter and by compiled
+code alike, with the function's frame still the last one. That is the
+stack of a fiber whose function waited, which PHP and its collector know
+how to leave and come back to. The fiber gives way there, unless the code
+goes on to make another call at once: two calls in a row count on nothing
+running between them, and that rule stays as it is before PHP 8.4.
+
+**Options.** Give way after every internal function, also where a call
+follows: no gain that was measured, and it gives up the rule above. Give
+way before an opcode that stores an argument as well, with the slot made
+safe for the collector first: measured only where the JIT leaves compiled
+code at its first step (`opcache.jit_hot_side_exit=0`: a 99th percentile
+of 15 ms to 9), and it writes into a frame that PHP is in the middle of
+filling, so it is left out. Have the watcher ask more often: the interrupt
+is taken at the same place however often it is asked for.
+
+**Measured.** Cloud VM (Xeon 2.1 GHz), native builds on PHP 8.6 with the
+JIT's defaults, 2 PHP threads on 2 CPUs: 8 connections on the light page of
+`examples/timeslice` (`/quick`) for 6 s, beside 2 connections that ask for
+500 ms of the loop one request after another (`/builds?ms=500`), 3 rounds:
+
+| | Light page, 99th percentile | Light requests answered in 6 s | Heavy requests done in 7 s |
+|---|---|---|---|
+| Before | 1,003 to 1,365 ms | 73 to 5,021 | 23 to 26 |
+| After | 9.1 to 9.7 ms | 11,071 to 11,951 | 27 to 28 |
+
+Beside requests that gave way before, nothing changed: the light page's
+median and 90th percentile beside `/compute`, `/work` and `/stretches`
+were the same within 0.3 ms in each of 2 rounds. A loop of such traces
+that calls no function of PHP's own still has no place to give way at.
+
+On the laptop (i7-8565U), static musl binaries on PHP 8.6.1, the branch
+below this change against this one, one server at a time on one core (both
+of its hardware threads) with 2 PHP threads, the same two loads, 5 rounds
+with each binary once a round, medians and ranges:
+
+| | Light page, 99th percentile | Light page, median | Light requests answered a second | Heavy requests done in 7 s |
+|---|---|---|---|---|
+| Before | 1,360 ms (983 to 1,460) | 1.36 ms (1.29 to 1.75) | 1,836 (469 to 3,737) | 21 (16 to 25) |
+| After | 7.0 ms (6.95 to 7.08) | 3.03 ms (2.80 to 3.28) | 2,459 (2,343 to 2,653) | 27 (26 to 27) |
+
+The 90th percentile was 672 ms and is 4.9. The median is longer: a light
+request now shares its thread with a heavy one in slices, where it was
+either answered at once or waited for a whole heavy request.

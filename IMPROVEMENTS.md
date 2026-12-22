@@ -4443,3 +4443,49 @@ this laptop it measures the CPU's clock more than the work. With one
 thread and one connection, the 2,040 rounds cost the PHP thread 397 µs
 with no sleep before them and 1,658 after a sleep of 10 ms, at a sampled
 1,444 MHz against 3,879 (`intel_pstate`, the powersave governor).
+
+## 65. A channel's values and waits in C
+
+[cairophp/cairo#265](https://github.com/cairophp/cairo/pull/265)
+
+**Why.** `Cairo\Channel` was PHP: a queue object for its values, two arrays
+of those that wait, and `send()` and `recv()` as methods that ask the
+context, make a waiter object and call into C to park. A round trip between
+two fibers over a channel was 1.5 µs.
+
+**The change.** The class that `Cairo\Channel` extends is C: a ring for the
+buffered values, which grows with what is buffered, the two lists of waits,
+and `send()` and `recv()` themselves. A value that is there, or a fiber
+that waits for one, is handed over with no PHP call, and a fiber of a
+request that has to wait parks from C under its context, whose properties
+C reads. `select()`, `close()`, `foreach` and a context's `done()` channel
+stay PHP and list their cases on the channel in C.
+
+**Options.** All of it in C, `select()` too: `select()` is where a
+timeout, a context's `done()`, the thread's own stack and several channels
+meet: a few hundred lines of policy that would be C, on a path that the
+hand-over in C already made faster. A second class in C beside the PHP one (the prototype): two
+kinds of channel for an app to choose between. C under the one class, with
+`select()` in PHP, has neither.
+
+**Measured.** Cloud VM (Xeon 2.1 GHz), native builds on PHP 8.6 with the
+JIT's defaults, one PHP thread, each case 100,000 to 500,000 times in one
+request, 8 runs of each binary in turns. Medians, and the fastest run:
+
+| Case | Before | In C |
+|---|---|---|
+| Send and receive, the channel has room, nobody waits | 49 ns (47) | 21 (21) |
+| Round trip between two fibers, `recv()` on both sides | 1,534 ns (1,479) | 794 (775) |
+| The same with `foreach` on one side | 1,678 ns (1,572) | 890 (834) |
+| The same, both channels with room for 1 | 1,637 ns (1,451) | 796 (769) |
+| A sender that waits for its receiver | 921 ns (783) | 438 (390) |
+| Round trip through `select()` with two cases on both sides | 3,083 ns (2,654) | 2,741 (2,391) |
+
+`async()` with `await()`, `Cairo\sleep(0)` and `Context::current()`, which
+the change does not touch, measured the same at their fastest (812 and 822
+ns, 611 and 595, 7 and 7). Memory: a channel that holds one value 403
+bytes to 203, an empty one 187 either way, 100,000 buffered values 31.2
+MiB to 30.7.
+
+No page of the suite uses a channel between its fibers, so none of them
+moves: this is for apps that do.

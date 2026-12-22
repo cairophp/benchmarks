@@ -4237,3 +4237,70 @@ with each binary once a round, medians and ranges:
 The 90th percentile was 672 ms and is 4.9. The median is longer: a light
 request now shares its thread with a heavy one in slices, where it was
 either answered at once or waited for a whole heavy request.
+
+## 62. PostgreSQL keeps a connection's statements prepared
+
+[cairophp/cairo#262](https://github.com/cairophp/cairo/pull/262)
+
+**Why.** Step 27 made a PDO pgsql statement one round trip. The server
+still parsed and planned the same SQL again for every request: on a page
+whose PHP is small, that is most of what its database does for it, and the
+time of each query is what a connection of the page waits for.
+
+**The change.** A connection made with the option
+`'cairo.keep_statements' => true` has the server prepare a statement at its
+fifth use, once, and Cairo runs it by name from then on, still in one
+round trip. It is done where pdo_pgsql calls libpq (`PQexecParams()`), so
+pdo_pgsql and the app's code are as they were. A kept name is used only
+outside a transaction, where the two refusals that a prepared statement
+alone can get (the server no longer has it; a migration changed the
+columns of its result) come before the statement has run, and it is then
+run again as it came. 256 statements a connection, and a name holds random
+bits of its connection.
+
+**Options.** On for every connection: it gains nothing behind a pooler in
+transaction mode that does not know prepared statements, and costs round
+trips there until the connection gives up, so the connection asks. Keep
+PHP's own prepared statements (`PDOStatement`) alive across requests: a
+statement object belongs to the code that made it, and one that is freed
+at the wrong moment waits for the server from wherever its last reference
+went. An API of its own for a kept statement: every query builder and ORM
+would have to call it. A package for Laravel alone: Symfony and plain PDO
+would have none.
+
+**Measured.** Cloud VM (Xeon 2.1 GHz), native builds on PHP 8.6, the
+server on one CPU with 2 PHP threads, PostgreSQL 16 on another, 16
+connections for 6 s, 4 rounds, each connection of a `Cairo\Pool`:
+
+| Page | Without the option | With it |
+|---|---|---|
+| Two lookups by key | 4,600 to 5,400 req/s, median 2.7 to 3.2 ms | 6,700 to 9,400 req/s, median 1.5 to 2.2 ms |
+| One join with a count | 4,200 to 4,400 req/s, median 3.3 to 3.4 ms | 7,200 to 8,200 req/s, median 1.8 to 2.0 ms |
+
+A connection that does not ask measured as before the change (4,800 to
+5,200 and 4,200 req/s). On a Laravel page of two queries (one of them with
+its values in the text, which is never kept) nothing was measured either
+way on this machine: the page's own PHP is 1.7 to 2 ms of CPU, and the
+gain is the database's.
+
+On the laptop (i7-8565U), static musl binaries on PHP 8.6.1, one server at
+a time on one core (both of its hardware threads) with 2 PHP threads and a
+`Cairo\Pool` of 8, PostgreSQL 16 on the other cores, 16 connections for
+10 s, 5 rounds with each variant once a round. Medians without and with the
+option, and the change round by round as its median and range:
+
+| Page | Requests a second | CPU for a request |
+|---|---|---|
+| Two lookups by key | 9,090 and 10,656, +17.2% (+14.7 to +20.3) | 195.8 µs and 176.3, -10.0% (-10.7 to -8.7) |
+| One join with a count | 10,833 and 14,140, +30.5% (+29.4 to +40.2) | 156.9 µs and 133.2, -15.1% (-17.7 to -14.3) |
+
+The join's median fell by 24% and its 99th percentile stayed (-0.9%, -17.0
+to +5.2). The lookups' median fell from 1.67 ms to 1.35, and their 99th
+percentile rose from 4.01 ms to 4.82 (+20.2%, +19.0 to +23.9, in every
+round): at that load the server used 1.88 of its 2 hardware threads with
+the option and 1.78 without. With each connection pausing 0 to 8 ms
+between its requests (the server at 0.95 and 0.99 of the 2), the 99th
+percentile was 6.28 ms without and 5.37 with (-14.5%, -32.2 to +1.2), the
+90th 2.02 ms and 1.58, at 3,089 and 3,208 requests a second. A connection
+that does not ask measured as the branch below this change (+0.5%, -1.9 to
++2.2, and -0.5%, -6.8 to +2.3).

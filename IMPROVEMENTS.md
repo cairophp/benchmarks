@@ -4799,6 +4799,21 @@ duel, 5 rounds: Symfony posts +35.6% [+21.8 .. +47.7], Laravel hello
 page that computes +10 to +14% with a median of 8.1 ms where it was 10.3
 and a 99th percentile of 35 ms where it was 30.
 
+The change as it ships, on the top of the stack (the static binary with
+steps 61 to 67, PHP 8.6.1), laptop, the switch off against on in one
+binary, 2 PHP threads, 16 connections, 5 rounds, medians. On the two
+CPUs: plain hello +11.9% [-12.5 .. +21.1] with 11.4% less CPU a request
+and a 99th percentile of 1.55 ms where it was 4.70; Laravel hello +10.2%
+[-4.4 .. +29.2] with 8.9% less CPU a request. The ranges are wide: these
+rounds ran beside the desktop.
+
+In a container limited to one CPU (`docker run --cpus=1` on the same two
+CPUs, Docker's default seccomp profile, its own pid namespace and
+`/proc`): plain hello +7.2% [-7.9 .. +14.7], CPU a request -8.9% [-14.1
+.. -2.2] (124.2 to 113.1 µs), 99th percentile 38.4 to 34.0 ms; Laravel
+hello -1.4% [-10.1 .. +10.9], CPU a request +1.8% [-10.0 .. +12.0], 99th
+percentile -3.1%: unchanged. Read inside the container, every thread of
+the server had the batch policy but one, the watcher of the time slices.
+
 Not measured: a kernel before 6.6, whose scheduler is another one (its
-rule for a batch thread that wakes is the same), and a container with a
-CPU limit.
+rule for a batch thread that wakes is the same).

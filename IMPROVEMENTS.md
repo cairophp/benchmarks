@@ -4490,3 +4490,129 @@ MiB to 30.7.
 
 No page of the suite uses a channel between its fibers, so none of them
 moves: this is for apps that do.
+
+## 66. mimalloc in the static binary, and the memory it frees given back
+
+[cairophp/cairo#266](https://github.com/cairophp/cairo/pull/266)
+
+**Why.** musl's allocator takes one lock for all the threads of a process
+and maps and unmaps each block of a few KiB, and the static binary calls
+it for everything outside PHP's own memory: the libraries (libpq,
+libcurl, OpenSSL, ICU), Go's calls into C, and the messages between Go
+and the PHP threads, among them the body of every answer.
+
+**The change.** The static musl binary links mimalloc (v3.7.2, pinned
+by its SHA-256, built as one object from its source, hardened:
+`MI_SECURE=4` with guard pages, encoded free lists and a check of each
+free, and `MI_SECURE_ENV=1`, so the environment changes none of its
+options) in the place of musl's allocator, and the link fails when any
+part of musl's allocator is in the binary beside it. Every musl build has
+it: the release binaries and the builder images, so an app's own build too.
+The glibc binary, its builder and the native image keep glibc's. Built and
+measured on amd64 only.
+
+mimalloc gives memory that was freed back to the system only on the slow
+path of an allocation, every few thousand of them on a thread, and never
+when a thread ends. A PHP thread whose requests allocate in PHP's own
+memory seldom takes that path, and a PHP thread allocates 2 to 3 MiB with
+`malloc()` as it starts (PHP's tables for the thread) and frees them as it
+ends. So the first build kept the memory of every PHP thread that was
+replaced, and of a burst of large answers. Cairo now calls mimalloc's
+documented `mi_collect()`: forced where a PHP thread has ended, and not
+forced every 10 s from a goroutine, which gives back only what has been
+free for mimalloc's purge delay (4 s), so the buffers that requests use all
+the time stay. The binary references `mi_collect()` weakly, so another
+allocator links and nothing is called, and the static link fails when
+the binary does not have it.
+
+**Options.** Measured in the cloud (static musl build of main, PHP 8.6,
+Laravel /api/hello, 8 PHP threads, 16 connections, anonymous memory after
+4 minutes; musl's allocator 78 MB):
+
+| What gives memory back | Anonymous MB |
+|---|---|
+| Nothing (the first build) | 113 to 117, and rising |
+| mimalloc's compile switch `MI_ARENA_PURGE_ON_FREE` (a purge at a later free, not documented) | 95 to 97 |
+| Only the call every 10 s | 92 to 94 |
+| **A thread's end and every 10 s (taken)** | **87.5 to 88.4** |
+| A thread's start, its end and every 10 s | 86.6 to 87.3 |
+| The same with the compile switch too | 87.3 |
+
+Dropped:
+
+- A purge delay of 0: the memory was fine, but every large block was given back and faulted in again on each request, at +54% CPU for answers of 100 KiB and +68% for 1 MiB.
+- The compile switch: it is no documented option, and with the calls it changes nothing.
+- The call at a thread's start: 0.2 to 1.2 MB at 8 threads, not worth a second place.
+- A limit of one forced call a second: 2 MB more on Laravel at 8 threads (89.5 against 87.3 MB). It saved 2.1% CPU only on a plain page whose threads were replaced 20 times a second.
+
+**Measured.** Two servers at the same time on one CPU, as in step 48,
+this change against main with musl's allocator, CPU per request with a
+95% interval.
+
+Laptop (i7-8565U), static release builds, 2 PHP threads, 8 rounds:
+
+| Page | CPU per request | req/s |
+|---|---|---|
+| Laravel hello | +0.7% [-0.2 .. +1.6] | -0.8% |
+| Laravel, a page with a query (users) | -0.5% [-1.3 .. +0.3] | +0.5% |
+| Laravel hello, 8 PHP threads | +0.9% [-0.7 .. +2.5] | -0.3% |
+| Symfony hello | -0.8% [-1.7 .. +0.1] | +0.7% |
+| Symfony posts | -4.6% [-5.1 .. -4.0] | +3.7% |
+| Plain hello | -3.5% [-4.1 .. -3.0] | +4.3% |
+| Plain, a MySQL query | -3.7% [-4.1 .. -3.2] | +3.1% |
+| Plain, a PostgreSQL query (pdo_pgsql) | -3.1% [-3.5 .. -2.7] | +2.2% |
+| Plain, a curl request to a local server | -1.8% [-2.1 .. -1.5] | +2.5% |
+| An answer of 16 KiB | -16.1% [-16.7 .. -15.5] | +38.7% |
+| An answer of 100 KiB | -18.0% [-18.4 .. -17.5] | +16.6% |
+| An answer of 1 MiB | -38.3% [-38.5 .. -38.1] | +99% |
+| A POST of 100 KiB | -19.9% [-20.8 .. -19.0] | +31.5% |
+
+Cloud VM (Xeon 2.3 GHz), static builds, 6 to 10 rounds:
+
+| Page | CPU per request | req/s |
+|---|---|---|
+| Symfony posts | -6.9% [-7.2 .. -6.4] | |
+| Plain, a query | -2.0% | |
+| Laravel hello | -1.8% [-4.5 .. +0.1] | |
+| Plain hello (10 rounds) | +0.9% [-1.3 .. +2.6] | |
+| Laravel, a query; Symfony hello | level | |
+| An answer of 16 KiB | -18.4% | +38% |
+| An answer of 100 KiB | -23.1% | +24% |
+| An answer of 1 MiB | -39.4% | +77% |
+| A POST of 100 KiB | -23.1% | +43% |
+
+The calls cost nothing measurable where threads stay: trims on against
+off in one binary, plain hello +0.3% [-1.4 .. +2.2] (cloud). Where a
+thread is replaced every 500 requests (about 20 a second) they cost 2.1%
+on a plain hello and on answers of 100 KiB, for 12 MB less RSS (cloud).
+
+Memory, laptop, anonymous MB at the end, main against this change side
+by side (wrk, 16 connections):
+
+| Server | main | mimalloc | More |
+|---|---|---|---|
+| Laravel hello, the app's threads, 15 min | 77.7 | 82.2 | +4.5 (+2.5 to +4.5 over the run) |
+| Laravel hello, 2 PHP threads, 5 min | 81.5 | 85.2 | +3.7 |
+| Laravel hello, 8 PHP threads, 5 min | 116.9 | 124.0 | +7 to +14 (Go's heap swings 10 MB on both) |
+| Laravel hello, 16 PHP threads, 5 min | 136.9 | 156.9 | +16 to +20 |
+| Plain hello, 3 min | 62.1 | 66.2 | +4.1 |
+| Threads replaced every 500 requests, 15 min | 75.6 | 82.7 | +7.1 (the first build: +16 to +19) |
+| Answers of 1 MiB for 20 s, then idle: at the end | 63.0 | 86.2 | +23 |
+| ... 10 s later, and after 30 s | 63.0 | 67.5 | +4.5 |
+
+On the server whose threads are replaced, both binaries grew by 11 to 12 MB
+in 15 minutes: that is not the allocator's. It is what PHP and OpenSSL keep
+for each thread that ends, about 400 bytes: the lists of `zend_dtoa()`,
+which PHP 8.4 to 8.6 free only when the process ends (fixed in PHP as
+GH-26008 for its next releases, and for the releases of today by
+[cairophp/cairo#257](https://github.com/cairophp/cairo/pull/257),
+a call at a thread's end), and OpenSSL's record of each configuration load,
+which PHP 8.5 and later make for every thread (not fixed anywhere).
+
+Uploads of 100 KiB swing both servers between 70 and 130 MB (Go's heap of
+the bodies), mimalloc about 10 MB higher on average (cloud). Lines of
+`/proc/PID/maps` at the end: 50 to 90 more with mimalloc, growing with the
+threads (its guard pages).
+Cairo's code on huge pages was 28,672 kB on both binaries on the laptop;
+in the cloud mimalloc's binary crossed one more 2 MiB boundary (one huge
+page more, 2 MB).

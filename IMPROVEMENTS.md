@@ -4686,12 +4686,37 @@ two framework apps need PHP 8.4): musl hello -2.0% [-2.7 .. -1.2] and
 +3.7%, a MySQL query -3.0% [-3.5 .. -2.5] and +2.6%; glibc -0.9% and
 +2.8%, -3.1% and +3.4%.
 
-{LAPTOP: these rounds trained with a script that asked the same pages;
-the numbers of binaries trained by the build's own trainer go here}
+Those rounds trained with a script that asked the same pages. The same
+duel with the counts that the build's own trainer makes (`scripts/pgo-train`
+in the Dockerfile's `pgo-train` stage, with no network; counts from the top
+of the stack, the binaries from this change on top of step 66), PHP 8.6.1,
+2 PHP threads, 16 connections, 6 rounds, the geometric mean of the rounds
+with its 95% interval, CPU per request and requests a second:
 
-The binary is 28 KB larger on musl and 2 MB on glibc, and has no code
-that counts. A release's build is one build, as before. A profile costs a
-counting build (20 minutes on musl, 9 on glibc), a training run of a
+| Page | musl, PHP 8.6 | glibc, PHP 8.6 |
+|---|---|---|
+| Laravel hello | -2.4% [-3.4 .. -1.4], +2.5% | -4.6% [-5.4 .. -3.8], +5.0% |
+| Laravel users (SQLite) | -3.6% [-4.8 .. -2.3], +3.8% | -4.9% [-5.2 .. -4.6], +5.3% |
+| Symfony hello | -1.8% [-2.4 .. -1.1], +0.9% | -4.1% [-4.6 .. -3.6], +2.9% |
+| Symfony posts | -1.4% [-2.9 .. +0.2], +1.8% | -4.4% [-5.4 .. -3.4], +5.1% |
+| Plain hello | -1.5% [-1.9 .. -1.2], +1.5% | -2.6% [-3.0 .. -2.2], +2.0% |
+| Plain, a MySQL query | -2.1% [-2.6 .. -1.5], +0.9% | -3.7% [-4.0 .. -3.3], +2.9% |
+
+In CPU per request without and with the profile, musl: Laravel hello 881
+to 860 µs, Laravel users 2,205 to 2,126, Symfony hello 147.0 to 144.5,
+Symfony posts 409 to 403, plain hello 41.7 to 41.1, a MySQL query 97.7 to
+95.6. glibc: 928 to 885, 2,389 to 2,273, 149.3 to 143.2, 411 to 393, 42.6
+to 41.4, 103.3 to 99.5. No round was dropped on musl; on glibc four runs
+(two pages, one round each, both servers) were dropped for a build that
+ran beside them or an answer that was no 200, and run again.
+
+Memory: 1.0 to 1.9 MB more on musl and 4.5 to 5.7 MB more on glibc, where
+the profiled code is 30 MB on huge pages instead of 28 (one 2 MiB page
+more).
+
+The binary's file is 16 KB larger on musl and 2.1 MB on glibc, and has no
+code that counts. A release's build is one build, as before. A profile costs a
+counting build (14 minutes on musl, 9.5 on glibc), a training run of a
 minute and a half, and is made again when PHP's version, its patches, its
 configure options or the build's image change.
 

@@ -4724,3 +4724,81 @@ An earlier try (the cloud VM, a native build with PHP as a library,
 another training set, with the look at Cairo's PHP and C layers) measured
 0 to 3% on Laravel and nothing on plain pages, and was not kept then.
 Not measured: arm64, where no profile was made yet.
+
+## 68. The server's threads under Linux's batch policy
+
+[cairophp/cairo#268](https://github.com/cairophp/cairo/pull/268)
+
+**Why.** A Laravel and a Symfony page measured faster with more PHP threads
+than CPUs, a plain page slower, and the reason was not the threads. PHP's
+own CPU for a request is the same with 2 threads or 8. Counted for each
+thread of the server (`/proc/PID/task/*/stat`) on a server whose CPUs all
+run PHP: Go's threads sleep and wake about 3.3 times a request (the
+request that arrives, its answer, the write), and under Linux's normal
+policy a thread that wakes takes the CPU from the thread that runs there,
+so each PHP thread was pushed off its CPU about once a request for a few
+microseconds of Go's work. More PHP threads only made Go's threads wait
+for a CPU, where they then took several events in one turn (1.7 sleeps a
+request with 4 threads, 0.9 with 8).
+
+**The change.** `cairo serve` gives every thread of the server Linux's
+batch policy (`SCHED_BATCH`), which needs no privilege and is no `nice`: a
+batch thread that wakes waits for a free CPU, or for the end of the turn
+of the thread that runs. While a CPU is free nothing changes. The watcher
+of the time slices keeps the normal policy, because its wake is the one
+that must come while every CPU runs PHP. A policy that the server was
+started with stays, and a kernel or a sandbox that refuses leaves the
+server as it was started. `--sched-batch=false` or `CAIRO_SCHED_BATCH=off`
+turns it off.
+
+**Options.** More PHP threads for each CPU: part of the gain on framework
+pages, 6 to 9% slower on a plain page, and a thread's memory each. The
+policy for Go's threads alone: measured no better (Laravel hello -0.7%
+[-5.5 .. +18.1], plain MySQL +0.7% [-21.1 .. +9.5] against all threads),
+and Go starts its next thread from whichever thread asks, a PHP thread in
+a callback too. `GOMAXPROCS=1`: halves Go's sleeps for 0 to 5% more
+requests. Docs only (`chrt -b 0 cairo serve`): the watcher of the time
+slices is batch then too.
+
+**Measured.** Laptop (i7-8565U, Linux 7.0, 1000 ticks a second), static
+musl build on PHP 8.6.1, the server on one core's two hardware threads
+with 2 PHP threads, wrk on a CPU of its own, the same binary with the
+switch off and on in turns, medians of 5 rounds with the range of the
+rounds:
+
+| Page, 16 connections | req/s | CPU per request | p99 |
+|---|---|---|---|
+| Plain hello | +10.0% [+7.2 .. +19.5] | -10.4% | 3.34 to 1.61 ms |
+| Laravel users (SQLite) | +8.7% [-4.2 .. +14.6] | -7.9% | -34% |
+| Symfony posts | +6.3% [+5.1 .. +10.3] | -5.5% | +1.5% |
+| Symfony hello | +3.7% [+2.9 .. +11.2] | -5.3% | -10% |
+| Plain, a MySQL query | +2.9% [-1.7 .. +9.0] | -3.2% | -5% |
+| Laravel hello | +1.9% [-4.1 .. +13.7] | -1.9% | -12% |
+
+At 64 connections: Laravel hello +6.6% [+1.5 .. +8.1] and -6.1% CPU,
+Symfony posts +5.6% [+5.0 .. +7.2] and -4.8%, plain hello +4.4%
+[+3.7 .. +4.8] and -4.6%. With 3 PHP threads on the two CPUs, the policy
+against none: Laravel hello +5.9% [+3.9 .. +9.0], plain hello +12.2%
+[+10.3 .. +13.4] with its 99th percentile at 1.66 ms where it was 6.17.
+
+What it costs, same laptop, off to on:
+
+| Case | Off | On |
+|---|---|---|
+| A file that Go serves alone, 1 connection, beside 16 of Laravel hello | 4,784 req/s, p50 0.134 ms, p99 3.42 ms | 1,187 req/s, p50 0.427 ms, p99 4.15 ms (Laravel beside it +27%) |
+| A page that waits, 32 connections, beside 2 requests that compute for 200 ms | 7,388 req/s, p50 4.23 ms, p99 9.36 ms | 6,400 req/s, p50 4.67 ms, p99 10.52 ms |
+| Half load (Laravel hello, 16 connections that pause 20 ms) | p50 1.42 ms, p99 12.3 ms | req/s +0.2%, CPU -6.2%, p50 1.48 ms, p99 13.0 ms |
+| MariaDB on the server's own two CPUs, plain MySQL, 16 connections | 8,796 req/s, p99 5.54 ms | 8,991 req/s (+2.8% [+0.2 .. +6.6]), p99 4.67 ms, the database's CPU per request unchanged |
+| The same, 64 connections | | -0.4% [-1.8 .. +1.3], p99 -1% |
+
+Cloud VM (Xeon, Linux 6.18, 250 ticks a second), native build, the same
+duel, 5 rounds: Symfony posts +35.6% [+21.8 .. +47.7], Laravel hello
++30.5% [+11.1 .. +38.5] with its median from 5.35 to 3.83 ms, plain hello
++22.9% [+12.7 .. +31.1]; the file beside a busy server had a median of
+0.95 ms where it had 0.14. Isolated mode there, 8 threads on 2 CPUs: a
+page that computes +10 to +14% with a median of 8.1 ms where it was 10.3
+and a 99th percentile of 35 ms where it was 30.
+
+Not measured: a kernel before 6.6, whose scheduler is another one (its
+rule for a batch thread that wakes is the same), and a container with a
+CPU limit.

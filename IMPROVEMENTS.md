@@ -4616,3 +4616,111 @@ threads (its guard pages).
 Cairo's code on huge pages was 28,672 kB on both binaries on the laptop;
 in the cloud mimalloc's binary crossed one more 2 MiB boundary (one huge
 page more, 2 MB).
+
+## 67. A release's PHP is compiled with a profile of Cairo's own pages
+
+[cairophp/cairo#267](https://github.com/cairophp/cairo/pull/267)
+
+**Why.** Most of a framework's request is PHP's own C code: the VM's
+handlers, the hash tables, the allocator, the string functions. gcc lays
+that code out by guesses about which branch is taken and which function
+calls which. With the counts of a run it knows: the paths that run stay
+together, the rest moves away, and what is called most is inlined.
+
+**The change.** A release's static binaries, on musl and on glibc, and the
+builder images have a PHP that gcc compiled with such counts
+(`-fprofile-use`). The counts are those of a training run inside a build
+whose PHP counts (`-fprofile-generate`): Cairo's own training pages (a
+small app with a router, templates, a model on SQLite, JSON and a
+validator, in fiber mode, and the classic example), served with no
+network. They are kept as a small image (1,668 files, 0.4 MB) that the
+repository names by its digest for each PHP, libc and architecture, so a
+release is built from an input that was reviewed and is the same binary
+when it is built again. Only PHP's own make has the flags: the libraries,
+Cairo's C and Go are compiled as before. A build stops on counts of
+another compiler or another PHP, and at a function whose code is not the
+one that was counted.
+
+**Options.** What the training runs. Cairo's own pages (taken), or the
+same with copies of the Laravel and the Symfony app beside them:
+
+| Page (static musl, PHP 8.6) | Cairo's pages | With Laravel and Symfony |
+|---|---|---|
+| Laravel hello | -1.5% [-2.1 .. -0.8] | -3.6% [-5.4 .. -1.8] |
+| Laravel users (SQLite) | -3.0% [-4.6 .. -1.4] | -5.2% [-6.0 .. -4.4] |
+| Symfony hello | -1.8% [-3.1 .. -0.5] | -4.3% [-5.0 .. -3.5] |
+| Symfony posts | -3.2% [-3.9 .. -2.5] | -4.7% [-5.8 .. -3.7] |
+| Plain hello | -1.1% [-1.5 .. -0.7] | 0.0% [-0.2 .. +0.2] |
+| Plain, a MySQL query | -2.0% [-2.6 .. -1.5] | -1.5% [-2.2 .. -0.8] |
+
+The frameworks in the training gain 2% more on their own pages and lose
+the plain page's gain. They are also code that is not Cairo's (the two
+frameworks and their vendor folders), run during a release's build and
+shaping its binary: not taken.
+
+Where the counts are. A training run is not the same twice (two runs gave
+two binaries), so a release that trained as it was built could not be
+built again. Counts in the repository: 16 sets of 1,668 binary files, new
+with every PHP release. A file of the release with its checksum: the
+release that is being made would have to exist first. Images by digest
+(taken): the registry stores them, the repository has one line for each,
+and the release checks that the repository's own workflow made each one
+on main.
+
+**Measured.** Laptop, two servers at the same time on one CPU as in step
+48, static builds, the profiled binary against the same build without a
+profile, CPU per request, median of 6 rounds with a 95% interval where it
+was kept, and requests a second:
+
+| Page | musl, PHP 8.6 | glibc, PHP 8.6 |
+|---|---|---|
+| Laravel hello | -1.5% [-2.1 .. -0.8], +1.8% | -4.2%, +4.9% |
+| Laravel users (SQLite) | -3.0% [-4.6 .. -1.4], +3.0% | -5.3%, +5.9% |
+| Symfony hello | -1.8% [-3.1 .. -0.5], +1.3% | -3.0%, +2.2% |
+| Symfony posts | -3.2% [-3.9 .. -2.5], +3.5% | -4.9%, +5.7% |
+| Plain hello | -1.1% [-1.5 .. -0.7], +1.4% | -2.1%, +4.1% |
+| Plain, a MySQL query | -2.0% [-2.6 .. -1.5], +1.6% | -2.8%, +1.7% |
+
+PHP 8.3.38, which has no JIT in the static binary, the plain pages (the
+two framework apps need PHP 8.4): musl hello -2.0% [-2.7 .. -1.2] and
++3.7%, a MySQL query -3.0% [-3.5 .. -2.5] and +2.6%; glibc -0.9% and
++2.8%, -3.1% and +3.4%.
+
+Those rounds trained with a script that asked the same pages. The same
+duel with the counts that the build's own trainer makes (`scripts/pgo-train`
+in the Dockerfile's `pgo-train` stage, with no network; counts from the top
+of the stack, the binaries from this change on top of step 66), PHP 8.6.1,
+2 PHP threads, 16 connections, 6 rounds, the geometric mean of the rounds
+with its 95% interval, CPU per request and requests a second:
+
+| Page | musl, PHP 8.6 | glibc, PHP 8.6 |
+|---|---|---|
+| Laravel hello | -2.4% [-3.4 .. -1.4], +2.5% | -4.6% [-5.4 .. -3.8], +5.0% |
+| Laravel users (SQLite) | -3.6% [-4.8 .. -2.3], +3.8% | -4.9% [-5.2 .. -4.6], +5.3% |
+| Symfony hello | -1.8% [-2.4 .. -1.1], +0.9% | -4.1% [-4.6 .. -3.6], +2.9% |
+| Symfony posts | -1.4% [-2.9 .. +0.2], +1.8% | -4.4% [-5.4 .. -3.4], +5.1% |
+| Plain hello | -1.5% [-1.9 .. -1.2], +1.5% | -2.6% [-3.0 .. -2.2], +2.0% |
+| Plain, a MySQL query | -2.1% [-2.6 .. -1.5], +0.9% | -3.7% [-4.0 .. -3.3], +2.9% |
+
+In CPU per request without and with the profile, musl: Laravel hello 881
+to 860 µs, Laravel users 2,205 to 2,126, Symfony hello 147.0 to 144.5,
+Symfony posts 409 to 403, plain hello 41.7 to 41.1, a MySQL query 97.7 to
+95.6. glibc: 928 to 885, 2,389 to 2,273, 149.3 to 143.2, 411 to 393, 42.6
+to 41.4, 103.3 to 99.5. No round was dropped on musl; on glibc four runs
+(two pages, one round each, both servers) were dropped for a build that
+ran beside them or an answer that was no 200, and run again.
+
+Memory: 1.0 to 1.9 MB more on musl and 4.5 to 5.7 MB more on glibc, where
+the profiled code is 30 MB on huge pages instead of 28 (one 2 MiB page
+more).
+
+The binary's file is 16 KB larger on musl and 2.1 MB on glibc, and has no
+code that counts. A release's build is one build, as before. A profile costs a
+counting build (14 minutes on musl, 9.5 on glibc), a training run of a
+minute and a half, and is made again when PHP's version, its patches, its
+configure options or the build's image change.
+
+An earlier try (the cloud VM, a native build with PHP as a library,
+another training set, with the look at Cairo's PHP and C layers) measured
+0 to 3% on Laravel and nothing on plain pages, and was not kept then.
+Not measured: arm64, where no profile was made yet.

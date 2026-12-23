@@ -4360,3 +4360,86 @@ range:
 
 The 99th percentile: +1.2% (-5.3 to +1.9) for the line, -10.7% for 4 KiB,
 and 40.0 ms to 20.7 for 256 KiB.
+
+## 64. Isolated mode: many threads, a few of them running
+
+[cairophp/cairo#264](https://github.com/cairophp/cairo/pull/264)
+
+**Why.** A thread of isolated mode has one request, so an app whose
+requests wait wants many threads. When its requests do not wait, every one
+of those threads computes at once: a thread that answers takes the next
+request itself, all stay runnable, and the system shares the CPUs among
+them in turns. A request paused halfway waits for the other threads'
+turns. 100 threads on 2 CPUs answered a page that only computes 27,400
+times a second with a 99th percentile of 74 ms, where 2 threads answer it
+44,100 times with 12 ms.
+
+**The change.** `$app->maxRunning(n)` (`limits.max_running`), off unless it
+is set. A request is given to a free thread only while fewer than `n`
+threads run one, and to the thread that was free last. A thread that
+sleeps with its request does not count: it says so before it sleeps, hands
+the requests that now have room to their threads, and counts again when it
+wakes, at once. While more than `n` run (threads woke), a thread whose
+request is over does not take the next one, which is how the number comes
+back down.
+
+**Options.** On by itself whenever there are more threads than CPUs: a
+call that waits where Cairo does not see it keeps its place, and the last
+row below is slower with it, so no app gets it unasked. A thread that
+wakes waits for a place too: a request in the middle of its work would
+wait with what it holds (a transaction, a lock) for requests that have not
+begun. Fewer threads (the 8 of the table): the requests that wait then
+wait for a thread.
+
+**Measured.** Cloud VM (Xeon 2.1 GHz), native build on PHP 8.6, the server
+on 2 CPUs, 200 connections for 5 s, 2 or 3 rounds:
+
+| Requests | 8 threads | 100 threads | 100, 2 running | 100, 4 running |
+|---|---|---|---|---|
+| Only compute (hello) | 41,500 req/s, p99 18 ms | 27,400, p99 74 ms | 35,900 to 38,900, p99 16 to 18 ms | 37,200 to 38,000, p99 19 to 22 ms |
+| Only wait (100 ms) | 78 | 976 | 976 | 976 |
+| Wait 2 ms, compute 2.5 ms | 718, p50 17 ms | 728 to 748, p50 210 to 245 ms | 763 to 776, p50 60 to 68 ms | 805 to 835, p50 45 ms |
+| Wait 10 ms, compute 0.5 ms | 725 | 2,677 to 2,806, p99 150 ms | 2,282 to 2,364, p99 120 ms | 2,371 to 2,461, p99 135 ms |
+
+Two kinds of requests at once, 100 connections on the page that only
+computes beside 50 on the one that waits 100 ms: the fast page was
+answered 25,300 to 28,000 times a second with a 99th percentile of 35 to
+37 ms on 100 threads, 27,200 to 32,700 with 10 to 11 ms with 2 running and
+29,200 to 34,900 with 13 to 15 ms with 4; the page that waits 460 times a
+second each way, its 99th percentile 135 ms and 117.
+
+The last row of the table is the cost: with the limit a request begins on
+a thread that has to be woken, where a thread that answered took the next
+one itself, and where each request computes for half a millisecond that
+wake-up is 8% more CPU for a request and 12 to 16% fewer answers at full
+load.
+
+On the laptop (i7-8565U), static musl binaries on PHP 8.6.1, one server at
+a time on one core (both of its hardware threads), 100 threads, 200
+connections for 5 s, 5 rounds with each variant once a round. Medians
+without the setting and with `maxRunning(threads: 2)`, and the change round
+by round as its median and range:
+
+| Requests | Requests a second | Median | 99th percentile |
+|---|---|---|---|
+| Only compute (hello) | 20,395 and 25,739, +26.2% (+21.5 to +32.3) | | 99.8 ms and 20.1 |
+| Wait 2 ms, compute 2.5 ms | 485 and 508, +4.7% (-1.4 to +6.7) | 278 ms and 163 | 2,110 ms and 1,870 (-39.6 to +80.7%) |
+| Wait 10 ms, compute 0.5 ms | 2,735 and 2,427, -11.3% (-13.1 to -9.5) | 71 ms and 84 | 144 ms and 112 |
+
+The page that only computes cost 97.9 µs of CPU a request without the
+setting and 75.3 with it (-23.1%), and its 90th percentile fell from 30.1
+ms to 10.9. The middle row's 90th percentile fell from 835 ms to 296. The
+last row is the cost that the cloud's table has: the server used 1.93 of
+its 2 hardware threads without the setting and 1.71 with it. The two pages
+that wait do a fixed amount of work (`usleep()`, then 13,350 or 2,040
+rounds of `md5()`): a first run with a page that computes until a time on
+the clock is not in this log, because without the setting such a page does
+less work for each request. A server that does not set it measured as the
+branch below this change on all three (+0.1%, -1.0 to +1.5; +2.4%, +0.2 to
++9.3; -0.9%, -2.3 to +1.7).
+
+The CPU for a request of the two pages that wait is not in the table: on
+this laptop it measures the CPU's clock more than the work. With one
+thread and one connection, the 2,040 rounds cost the PHP thread 397 µs
+with no sleep before them and 1,658 after a sleep of 10 ms, at a sampled
+1,444 MHz against 3,879 (`intel_pstate`, the powersave governor).

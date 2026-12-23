@@ -4304,3 +4304,59 @@ percentile was 6.28 ms without and 5.37 with (-14.5%, -32.2 to +1.2), the
 90th 2.02 ms and 1.58, at 3,089 and 3,208 requests a second. A connection
 that does not ask measured as the branch below this change (+0.5%, -1.9 to
 +2.2, and -0.5%, -6.8 to +2.3).
+
+## 63. `Cairo\Net` costs less for each connection and each byte
+
+[cairophp/cairo#263](https://github.com/cairophp/cairo/pull/263)
+
+**Why.** A `Cairo\Net` connection was given 64 KiB to read ahead into when
+it was made. Memory of that size is 14 µs to allocate and wipe, and most
+connections are made for one exchange. And what a connection or a datagram
+socket wrote and read crossed between PHP and Go as base64 text: encoded on
+one side, decoded on the other, a third larger on the way.
+
+**The change.** A connection reads ahead into 4 KiB, the default of Go's
+`bufio`, which is what `readLine()` needs; a read of that many bytes or
+more goes around the buffer into its own memory, as it did. The bytes cross
+as they are: the format of an operation's arguments and of its result has
+a binary-safe string both ways.
+
+**Options.** A pool of 64 KiB readers, given back when a connection
+closes: as fast as the small buffer (282 to 310 µs against 280 to 306 for
+the line below), with a reader that must never be given back while a read
+is under way on it. A reader made at the first `readLine()`: one more
+state of a connection, for the time of a 4 KiB allocation. The small
+buffer has neither.
+
+**Measured.** Cloud VM (Xeon 2.1 GHz), native builds on PHP 8.6, the
+server on two CPUs with 2 PHP threads, an echo server on another, 16
+connections for 6 s, 5 rounds. Each request dials, writes once, reads once
+and closes. CPU for a request, median and range:
+
+| Exchange | Before | Bytes as they are | And the 4 KiB buffer |
+|---|---|---|---|
+| A line of 20 bytes | 371 µs (340 to 408) | 352 (338 to 400) | 310 (291 to 336) |
+| 4 KiB each way | 379 µs (363 to 439) | 375 (331 to 390) | 303 (274 to 346) |
+| 256 KiB each way | 2,566 µs (2,448 to 2,686) | 1,301 (1,237 to 1,367) | 1,282 (1,212 to 1,300) |
+
+Requests a second, the medians before and after: 4,840 and 5,730, 4,870
+and 6,040, 740 and 1,460. A line of 64 KiB, which is read through the
+buffer a byte at a time, and twenty short lines on one connection measured
+the same with either buffer (means of 1,314 µs with 64 KiB and 1,376 with
+4 KiB, each within the other's range; 1,313 and 1,294).
+
+On the laptop (i7-8565U), static musl binaries on PHP 8.6.1, the branch
+below this change against this one, one server at a time on one core (both
+of its hardware threads) with 2 PHP threads, an echo server on the other
+cores, 16 connections for 10 s, 5 rounds with each binary once a round.
+Medians before and after, and the change round by round as its median and
+range:
+
+| Exchange | Requests a second | CPU for a request |
+|---|---|---|
+| A line of 20 bytes | 5,348 and 5,534, +3.5% (+2.1 to +4.2) | 360.5 µs and 349.2, -3.1% (-3.8 to -2.5) |
+| 4 KiB each way | 4,669 and 5,238, +12.2% (+11.2 to +14.3) | 412 µs and 368.5, -10.6% (-11.5 to -10.1) |
+| 256 KiB each way | 704 and 1,362, +93.5% (+85.9 to +99.1) | 2,813 µs and 1,443, -48.7% (-50.1 to -46.9) |
+
+The 99th percentile: +1.2% (-5.3 to +1.9) for the line, -10.7% for 4 KiB,
+and 40.0 ms to 20.7 for 256 KiB.

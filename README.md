@@ -143,10 +143,11 @@ machine never stand beside those of another.
   times RoadRunner's. On hello, Swoole and Cairo are within a tenth with the
   JIT on, and Swoole is 19% ahead with it off. With 16 requests in flight a
   thread instead of 8, Cairo answered 25,588 and 8,039.
-- Plain MySQL query: Swoole is 15% ahead with the JIT on, on 1.5 of its two
-  CPUs where Cairo uses 1.8, and the two are level with it off. Both answer
-  more than twice ReactPHP's requests and over four times those of the
-  servers with a worker for each request.
+- Plain MySQL query: Swoole is 15% ahead with the JIT on in the table and
+  5% ahead (41,169 against 39,203) in five more rounds of that page taken
+  right after, on 1.5 of its two CPUs where Cairo uses 1.8. The two are
+  level with the JIT off. Both answer more than twice ReactPHP's requests
+  and over four times those of the servers with a worker for each request.
 - Plain hello: Swoole answers 3 times Cairo's requests. As in the tables
   below, its HTTP server is C inside the PHP process. Cairo is a quarter
   ahead of ReactPHP with the JIT on for both.
@@ -154,6 +155,10 @@ machine never stand beside those of another.
   for Swoole on Symfony's hello, 14% and 7% on Symfony's page with a query,
   21 to 48% for ReactPHP and Amp on the plain pages, 4 to 6% for Cairo
   there.
+- Latency is in the results file and not in these tables: on this machine
+  the 99th percentile moves too much from round to round to rank servers by
+  it. Over those five rounds of the plain MySQL query it was 10 to 21 ms
+  for Cairo and 5 to 54 ms for Swoole (medians 15 and 9).
 - Memory while serving (PSS, MiB), JIT on. Symfony's page: Swoole 64,
   FrankenPHP 104, Cairo 110, RoadRunner 132. Laravel's page: Swoole 196,
   FrankenPHP 196, RoadRunner 209, Cairo 225, ReactPHP 313. Plain hello:

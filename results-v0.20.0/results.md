@@ -28,9 +28,12 @@ Columns: requests a second (median, then the lowest and highest round),
 latency in ms (median and 99th percentile), CPU for a request in µs, memory
 (PSS, MiB), failed requests, CPUs the server used, steal in %, rounds.
 
-The machine's speed drifted during the run: the last table measures the
-release beside the control alone, half an hour after the first one, and
-both are slower there. Compare rows inside one table only.
+The machine's speed drifted during the run: "Symfony again" measures the
+release beside the control alone, half an hour after the first table, and
+both are slower there. Compare rows inside one table only. The 99th
+percentile moves more than that from round to round: "Plain PHP pages
+again" has five more rounds of the release, the control and Swoole, taken
+right after the others, and the raw file has each round.
 
 ## Symfony
 
@@ -148,3 +151,18 @@ cairo-b-fibers          6562         [6348..7575]    4.92     7.86    300.3     
 cairo-r-fibers          6172         [6000..6916]    5.17     8.62    319.3    109    0  1.97   0.1 6
 ```
 
+## Plain PHP pages again: five rounds of the release, the control and Swoole
+
+```
+hello
+server                 req/s           [min..max]     p50      p99   us/req    MiB  err  cpus steal n
+swoole@jit            226329     [189835..237944]    0.33     0.82      8.8     39    0  1.99   0.0 5
+cairo-b                66315       [65119..69587]    0.91     2.83     28.6     70    0  1.91   0.1 5
+cairo-r                64630       [60680..67162]    0.93     2.91     29.3     90    0  1.90   0.1 5
+
+mysql
+server                 req/s           [min..max]     p50      p99   us/req    MiB  err  cpus steal n
+swoole@jit             41169       [37689..47439]    1.61     8.90     35.1     41    0  1.44   0.1 5
+cairo-r                39203       [37188..40581]    1.51    15.48     46.5     94    0  1.81   0.1 5
+cairo-b                39159       [37225..44323]    1.49    22.69     45.0     74    0  1.80   0.2 5
+```

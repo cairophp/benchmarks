@@ -165,6 +165,13 @@ machine never stand beside those of another.
   ReactPHP 36, Swoole 39, Amp 41, nginx + FPM 61, Cairo 90, FrankenPHP 134,
   RoadRunner 714.
 
+Eight hours earlier, in the night before the release, the same code was
+measured on this VM as a build of main (7b7a563), with the same servers,
+pages and settings: [results-v0.20.0/main.md](results-v0.20.0/main.md). The
+machine was faster in that night (most rows are 10 to 30% higher), and with
+the JIT on the first two servers of every page were the same as here. The
+charts on Cairo's landing page are from that run.
+
 ## Results (2026-12-05, Cairo v0.13.1)
 
 Requests per second, median of three 10-second runs, on a cloud VM (KVM,

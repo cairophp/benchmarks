@@ -74,6 +74,97 @@ server is pinned to two physical cores (CPUs 0,1,4,5), wrk/ghz to CPUs 2,3,6
 and the upstream to CPU 7; the databases are not pinned. Each case runs 3 s
 of warm-up, then 3 runs of 10 s; tables show the median.
 
+## Results (2026-12-24, Cairo v0.20.0)
+
+Requests per second, median of three 8-second runs after 2 s of warm-up, on
+the cloud VM of the section below (KVM, 4 vCPUs of a Xeon at 2.3 GHz, 15 GB,
+kernel 6.18): the server on CPUs 0 and 1, the load generator, MariaDB and
+everything else on CPUs 2 and 3. This run is not the Docker suite of `run.sh`
+either, and it has other pages than [Cases](#cases): the hello and mysql
+cases of `apps/workload.php`, and the same two kinds of page in a Laravel
+13.46 app, served through Octane 2.27 with each server's driver, and in a
+Symfony 8.2 app, served through each server's runtime. Both apps have a
+hello route and a page that reads 20 rows from SQLite, which Laravel returns
+as JSON (Eloquent) and Symfony renders with Twig (DBAL). ReactPHP has no
+Octane driver: a small bridge hands its requests to Octane's own worker.
+
+Cairo is the released static binary of v0.20.0 (`cairo-linux-amd64`, PHP
+8.6.1) on the host, at its defaults. The others run in containers with host
+networking on the same two CPUs: nginx 1.29 + PHP-FPM, FrankenPHP 1.14.1,
+RoadRunner 2025.1.15, ReactPHP (react/http 1.12) and Amp (amphp/http-server
+3.4) on PHP 8.6.0, and Swoole 6.3.1 on PHP 8.5.14. The plain pages have 64
+connections, two threads or processes for Cairo, Swoole, ReactPHP and Amp,
+40 workers for the others, and 40 database connections for each server. The
+Laravel and Symfony pages have 32 connections and two threads or workers
+for every server (ReactPHP serves Laravel with 40 processes); Cairo is in
+fiber mode with 8 requests in flight a thread. No request failed.
+
+Since v0.20.0 Cairo turns PHP's JIT on by itself (`opcache.jit = 1054` with
+a buffer of 64 MB, on PHP 8.4 and newer), so there are two tables. In the
+first, the other servers get those two settings as well, and
+`mysqlnd.collect_statistics = 0`, which Cairo also sets:
+
+| Page | Cairo | Swoole | ReactPHP | Amp | FrankenPHP | RoadRunner | nginx + FPM |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| plain hello | 68,444 | 202,363 | 54,225 | 23,984 | 13,348 | 6,619 | 13,504 |
+| plain mysql | 38,765 | 44,770 | 17,142 | 6,170 | 8,305 | 6,215 | 8,009 |
+| Laravel hello | 2,795 | 1,420 | 1,620 | – | 1,566 | 764 | – |
+| Laravel, 20 rows as JSON | 1,371 | 731 | 820 | – | 787 | 584 | – |
+| Symfony hello | 23,120 | 25,143 | – | – | 8,596 | 3,798 | – |
+| Symfony, 20 rows in a Twig page | 7,132 | 5,136 | – | – | 3,677 | 2,230 | – |
+
+In the second, every server has the JIT off, as in the sections below:
+
+| Page | Cairo | Swoole | ReactPHP | Amp | FrankenPHP | RoadRunner | nginx + FPM |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| plain hello | 64,567 | 204,492 | 44,851 | 17,083 | 13,054 | 7,581 | 13,377 |
+| plain mysql | 37,166 | 38,731 | 11,610 | 4,879 | 8,690 | 5,344 | 7,380 |
+| Laravel hello | 2,440 | 1,482 | 1,516 | – | 1,329 | 829 | – |
+| Laravel, 20 rows as JSON | 1,121 | 830 | 883 | – | 768 | 580 | – |
+| Symfony hello | 14,150 | 16,805 | – | – | 8,132 | 3,479 | – |
+| Symfony, 20 rows in a Twig page | 6,243 | 4,813 | – | – | 3,375 | 1,925 | – |
+
+Amp has no maintained bridge that serves a Laravel or a Symfony app, the
+ReactPHP runtime for Symfony (runtime/react) serves PSR-15 handlers and not
+a kernel, and nginx + FPM was measured on the plain pages only. Every row,
+with its latency, CPU for a request and memory, is in
+[results-v0.20.0](results-v0.20.0/results.md), beside the raw runs. This
+machine's speed moves: the control rows there show the same binary on the
+same page up to a sixth apart within an hour. Compare inside one table only,
+and read a difference of less than a tenth as none. The numbers of one
+machine never stand beside those of another.
+
+- Laravel: Cairo answers 1.7 times the requests of the next server on both
+  pages with the JIT on, and 1.3 to 1.6 times with it off. The JIT gives
+  Cairo 15 and 22% there, and the other servers between 12% less and 18%
+  more, with no pattern.
+- Symfony: on the page with a query and a template Cairo answers 1.4 times
+  Swoole's requests (1.3 with the JIT off), 1.9 times FrankenPHP's and 3.2
+  times RoadRunner's. On hello, Swoole and Cairo are within a tenth with the
+  JIT on, and Swoole is 19% ahead with it off. With 16 requests in flight a
+  thread instead of 8, Cairo answered 25,588 and 8,039.
+- Plain MySQL query: Swoole is 15% ahead with the JIT on in the table and
+  5% ahead (41,169 against 39,203) in five more rounds of that page taken
+  right after, on 1.5 of its two CPUs where Cairo uses 1.8. The two are
+  level with the JIT off. Both answer more than twice ReactPHP's requests
+  and over four times those of the servers with a worker for each request.
+- Plain hello: Swoole answers 3 times Cairo's requests. As in the tables
+  below, its HTTP server is C inside the PHP process. Cairo is a quarter
+  ahead of ReactPHP with the JIT on for both.
+- What the JIT gives differs by page and by server: 63% for Cairo and 50%
+  for Swoole on Symfony's hello, 14% and 7% on Symfony's page with a query,
+  21 to 48% for ReactPHP and Amp on the plain pages, 4 to 6% for Cairo
+  there.
+- Latency is in the results file and not in these tables: on this machine
+  the 99th percentile moves too much from round to round to rank servers by
+  it. Over those five rounds of the plain MySQL query it was 10 to 21 ms
+  for Cairo and 5 to 54 ms for Swoole (medians 15 and 9).
+- Memory while serving (PSS, MiB), JIT on. Symfony's page: Swoole 64,
+  FrankenPHP 104, Cairo 110, RoadRunner 132. Laravel's page: Swoole 196,
+  FrankenPHP 196, RoadRunner 209, Cairo 225, ReactPHP 313. Plain hello:
+  ReactPHP 36, Swoole 39, Amp 41, nginx + FPM 61, Cairo 90, FrankenPHP 134,
+  RoadRunner 714.
+
 ## Results (2026-12-05, Cairo v0.13.1)
 
 Requests per second, median of three 10-second runs, on a cloud VM (KVM,

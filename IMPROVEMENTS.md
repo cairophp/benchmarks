@@ -4817,3 +4817,116 @@ the server had the batch policy but one, the watcher of the time slices.
 
 Not measured: a kernel before 6.6, whose scheduler is another one (its
 rule for a batch thread that wakes is the same).
+
+## 69. A public folder asks the kernel once about a request that is a route's
+
+[cairophp/cairo#274](https://github.com/cairophp/cairo/pull/274)
+
+**Why.** A run with every server tuned left a question: Swoole answers
+more Symfony hellos with more workers than CPUs, and Cairo gains nothing
+from more PHP threads. Counted for each thread of both servers, the reason
+is that on a small page Cairo's CPUs are full of Go's side of a request,
+not of PHP: 38 to 41 µs of a Symfony hello's 87 to 92 are Go's threads. Two layers of
+that side do work for every request that nearly no request needs. This is
+the first: `publicDir()` asks its folder about every GET before the app's
+routes, and a request that is a route's walked its name through the
+folder's `os.Root` (a cleaned copy of the path, the rules for a name, an
+`fstatat()` under the root): 0.7 to 0.9 µs and 9 allocations.
+
+**The change.** The server keeps the folder open and asks the kernel once
+about the first part of the path (`fstatat()` on the open folder, which
+follows no link). Only "nothing has that name" is an answer: the request
+is the app's. Every other answer, an error too, goes the way it went, so
+what is served and what is refused are the same. Nothing is remembered: a
+file is served from the moment it is in the folder. Linux only; elsewhere
+the old way.
+
+**Options.** The names in the folder remembered and read again every
+second: 40 ns for a miss, but a file that was just written (a build's, an
+upload's) would be a 404 for up to a second. The kernel's file events for
+the folder: they do not arrive in a directory shared with a container,
+which is why `--watch` does not use them either.
+
+**Measured.** The package's own benchmark (`BenchmarkPublicMiss`, 2 CPUs),
+a folder with three files: `/hello` 668 to 722 ns, 336 bytes and 9
+allocations before, 300 to 337 ns, 8 bytes and 1 allocation now;
+`/api/items/42` 883 to 939 ns and 10 allocations before, 298 to 358 ns and
+1 now.
+
+In a server (cloud VM: Xeon at 2.3 GHz, 4 CPUs, Linux 6.18; static musl
+binaries of main and of main with this change, PHP 8.6.0; the Symfony app
+through cairophp/symfony-runtime, 2 PHP threads on 2 CPUs, wrk with 32
+connections on the other two; the binaries in turns), the layer's cost by
+the profile (`perf`, 1999 samples a second, each sample given to the
+function of the server that owns it, the kernel's part included):
+
+| Page | CPU per request | The public folder's part, before | Now |
+|---|---|---|---|
+| Symfony hello, 4 rounds | 92 µs | 1.57 µs | 0.79 µs |
+| Symfony posts, 3 rounds | 350 µs | 1.83 µs | 0.85 µs |
+
+Requests a second did not move beyond what the machine varies by itself
+(hello: 20,823 before and 21,043 now, with rounds from 20,590 to 22,165):
+0.8 µs is 0.9% of a Symfony hello and 0.3% of the query page, and a
+Laravel page (about 700 µs) has a tenth of a percent of it.
+
+## 70. A route's timeout makes its timer only when something asks for it
+
+[cairophp/cairo#275](https://github.com/cairophp/cairo/pull/275)
+
+**Why.** The second layer of step 69's finding. `Middleware::timeout()`
+gave every request `context.WithTimeout`: a timer, a place among the
+children of the request's context and eight allocations, taken down again
+when the handler returned, for a deadline that nearly no request reaches.
+2.5 µs of a Symfony hello by the profile.
+
+**The change.** The middleware's context only says when it ends, and
+becomes the standard library's own (`context.WithDeadline`, made once) the
+first time something asks whether it has ended: `Done()`, `Err()` from the
+deadline on, and every context that the standard library derives from it,
+which asks its parent's `Done()` as it is made. The one that waits without
+asking is the engine's wait for PHP's answer: it asks whether the deadline
+is still pending and then watches the request's own context and a timer
+that the pooled request keeps from one request to the next. Neither is
+taken for the end: each only sends the wait on to the context's own
+`Done()`. A request whose context has a deadline already gets
+`context.WithTimeout` as before. HTTP only.
+
+**Options.** A context of our own that is pooled: a handler that kept it
+past its request would read another request's. The deadline kept beside
+the context, for the engine alone: anything that asks the context then
+never hears of it, which fails open. One goroutine that sweeps the
+requests in flight for those past their deadline: a second way to end a
+request beside the context's, to save one timer. The middleware applied
+once for the routes instead of to each: about twice the gain, and a route
+added later could be left without its deadline with no test that sees it.
+
+**Measured.** The package's own benchmark (`BenchmarkTimeout`, a request
+whose context can be canceled, as a server's is): 623 to 679 ns, 592
+bytes and 5 allocations before, 204 to 226 ns, 384 bytes and 2 now. With
+a wait as the engine's beside it: 1,625 ns over a request with no timeout
+before, 850 now.
+
+In a server, step 69's machine and method, main against main with this
+change alone. The layer is `context.WithDeadlineCause`, `WithTimeout`,
+the timer context's cancel and the middleware before, and the middleware,
+the engine's `watch` and what `await` and `free` cost more now:
+
+| Page | CPU per request | The timeout's part, before | Now |
+|---|---|---|---|
+| Symfony hello, 4 rounds | 92 µs | 2.48 µs | 1.16 µs |
+| Symfony posts, 3 rounds | 350 µs | 2.76 µs | 1.83 µs |
+
+Nothing moved into Go's scheduler or its timers (every owner of the two
+profiles compared). Requests a second did not move beyond the machine's
+noise here either (hello: 20,823 and 20,919).
+
+Both steps in one binary against main, Symfony hello, 5 rounds in turns:
+the public folder's part 1.54 to 0.75 µs and the timeout's with the wait
+4.44 to 3.41, 22,066 requests a second before and 22,123 now, 87.0 µs of
+CPU a request and 86.4, with rounds from 81 to 93 either way. So the two
+are worth about 2% of a Symfony hello and half a percent of its query
+page, which this machine cannot show in requests a second and the profile
+can. A small page on Cairo is still mostly Go's HTTP server (net/http
+about 11 µs, the kernel's send about 10): these two were what could go
+without touching that.

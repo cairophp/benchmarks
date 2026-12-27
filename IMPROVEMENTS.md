@@ -5252,3 +5252,52 @@ context (35 in the hook itself).
 **Not done, named for later.** Locks, maps and counters that all threads
 share, by a name: the next step, where the cost that counts is the copy
 of a value between threads.
+
+## 77. `Cairo\Sync\Atomic` and `Cairo\Sync\Map`: shared values without an operation (candidate 104)
+
+**What.** The first two things that every PHP thread of a server shares
+by a name: an integer (`Atomic::named('hits')`, on Go's `atomic.Int64`)
+and a map (`Map::named('rates')`, on Go's `sync.Map`). A PHP thread has
+its own memory, so what is shared lives in Go, and a value crosses as a
+copy. Each call is one small step in Go, so what it costs is the way
+there. The first build went through `Go::callNow()`, the way every
+operation of Cairo's PHP takes: a PHP array for the arguments, its
+encoding, the op registry, an answer decoded into a PHP value. The second
+is two C functions of their own (`cairo_atomic()`, `cairo_shared_map()`):
+an atomic's integers cross as they are, and a map's key and values as
+the bytes of each, one behind the other in one buffer, with the answer
+written into room on the caller's stack.
+
+**Options.** Shared memory and atomics by hand in C: about 20 ns an
+operation, and a map, its memory and its locks of our own to keep right;
+Mohamed's decision is Go for what is shared and C for a thread's own
+locks. Go's `sync.Map` against a map of our own under a `RWMutex`: the
+standard type, made for keys that are written once and read by many,
+which is what a shared cache is. Values kept as their bytes against
+decoded Go values: Go never reads a value, so the bytes are compared and
+handed back as they came. `serialize()` against JSON for what is no
+scalar: an object stays an object and an array keeps its keys' types.
+
+**Measured.** Cloud VM, 4 CPUs, PHP 8.6.1, a script of `cairo php`, the
+best of seven rounds of 200,000 calls; an empty closure call is 12 ns of
+each number.
+
+| Call | Through `Go::callNow()` | Direct |
+|---|---:|---:|
+| `Atomic::load()` | 380 ns | 92 ns |
+| `Atomic::add()` | 423 ns | 105 ns |
+| `Atomic::named()` + `add()` | 448 ns | 126 ns |
+| `Map::load()`, an integer | 725 ns | 217 ns |
+| `Map::store()`, an integer | 986 ns | 352 ns |
+| `Map::load()`, a small array | 1,093 ns | 563 ns |
+| `Map::store()`, a small array | 1,342 ns | 731 ns |
+| `Map::compareAndSwap()` | 900 ns | 317 ns |
+
+An atomic is now at the floor this log has for a call into Go (95 to
+115 ns, step 37). A map's array pays PHP's `serialize()` and
+`unserialize()` on top, about 350 ns of the 563 and 731.
+
+**Not done, named for later.** A value kept decoded for the thread that
+stored it (a second `load()` of the same bytes would skip
+`unserialize()`): only worth it for a page that reads one large value
+many times. Channels and locks by a name: the next steps.

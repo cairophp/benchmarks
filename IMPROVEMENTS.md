@@ -5036,3 +5036,80 @@ straight to the next ready fiber (3,642 instructions for the round trip
 as test code), the waits of `sleep()` and `await()` in C, `select()` in
 C, and a short look before a PHP thread sleeps after it handed work to
 another PHP thread (a lone `offload()` 28 µs to 2.5).
+
+## 73. A fiber that waits switches straight to the next one, a sleep parks from C
+
+[cairophp/cairo#317](https://github.com/cairophp/cairo/pull/317)
+
+**Why.** After step 72, the instructions of a channel round trip between
+two fibers (4,450, two waits and two wake-ups) were mostly the switches
+themselves: a fiber that began to wait went back to its thread's loop,
+which took the next fiber off the ring and switched to it. Two switches,
+each with PHP's observers and Cairo's four, where the loop did nothing in
+between. And `Cairo\sleep()` was nine PHP calls around the one C function
+that parks: 2,900 of a sleep's 5,600 instructions were PHP's interpreter.
+
+**The change.** Three, a commit each.
+
+1. `handoff()` in `fibers.c`: the fiber that begins to wait makes one
+   switch to the next ready fiber, with PHP's own steps for a suspend and
+   a resume. Only under the budget of `cairo_run_ready()` (the loop is
+   back after 64, for Go's events and the timers), only from a fiber that
+   the loop resumed to one that is bound to a request. The time slice's
+   timer became a `turn` hook, called as a fiber gets the thread, and is
+   no fiber switch observer any more. Cairo's own PHP suspends with
+   `cairo_suspend()`, so `await()` and a Go operation's wait hand on too.
+2. `cairo_sleep()` in `under.c`: the sleep of a fiber of a request reads
+   its context in C, with what `channel.c` already read for `recv()` and
+   `send()`. Every other case stays PHP's.
+3. A channel's wait takes the node of the thread's last wait that is over.
+
+**Options.** For the switch: a cheaper loop keeps both switches; one
+merged observer in place of Cairo's four gains little. For the sleep:
+`Cairo\sleep()` as an internal function saves one more PHP frame and
+moves the fallback and the stubs to C. For the node: a free list is more
+code for the same gain in what was measured; the fiber's stack is where
+a channel must not point after a fatal error.
+
+**Measured.** Cloud VM, 4 CPUs, PHP 8.6.1, one PHP thread, main with step
+72 against the change. Instructions of one operation (callgrind):
+
+| Operation | PHP linked in, before | Now | PHP as a library, before | Now |
+|---|---:|---:|---:|---:|
+| Channel round trip between two fibers | 4,450 | 3,475 | 4,653 | 3,655 |
+| `sleep(0)` among 64 fibers | 5,621 | 1,684 | 5,821 | 1,773 |
+| `async()` + `await()`, the task never waits | 10,395 | 10,397 | 10,685 | 10,713 |
+| Round trip through `select()` | 40,377 | 39,634 | 41,904 | 41,163 |
+| Body of a page with 8 tasks, a channel and 32 sleeps | 303,900 | 176,600 | 315,000 | 182,400 |
+
+By part, PHP as a library: the round trip 4,818 to 3,841 with the direct
+switch (on the main before the clock change of cairo#315, which took 170
+off by itself), 3,857 to 3,662 with the node; the sleep 5,512 to 1,762
+with `cairo_sleep()`.
+
+Wall ns, every build once a round in turned order, the three rounds:
+
+| Operation | PHP linked in, before | Now | PHP as a library, before | Now |
+|---|---:|---:|---:|---:|
+| Channel round trip between two fibers | 441 / 446 / 382 | 288 / 332 / 295 | 401 / 402 / 461 | 314 / 300 / 348 |
+| Round trip through `select()` | 2,681 / 2,717 / 2,343 | 2,093 / 2,375 / 2,061 | 2,320 / 2,306 / 2,650 | 2,277 / 2,282 / 2,652 |
+| `Cairo\sleep(0)`, one fiber | 386 / 391 / 343 | 282 / 327 / 280 | 350 / 351 / 413 | 296 / 298 / 342 |
+| `sleep(0)` among 64 fibers | 308 / 335 / 296 | 179 / 204 / 177 | 311 / 310 / 347 | 184 / 185 / 214 |
+| `async()` + `await()` | 526 / 613 / 534 | 519 / 715 / 519 | 557 / 556 / 628 | 546 / 555 / 637 |
+
+Go's channel round trip on the same machine, measured for step 72: 335
+to 355 ns.
+
+The page with 8 tasks under load (2 PHP threads, PHP linked in, two
+rounds of 4 s): at 4 connections 20,213 and 19,337 requests a second
+before and 23,079 and 21,124 now (108 and 112 µs of CPU a request to 96
+and 104); at 16 connections 40,609 and 38,903 before and 40,967 and
+44,939 now (68.6 and 71.4 µs to 67.0 and 61.3). The machine's noise is
+about 7%. A page of a framework switches a few times a request and was
+not measured again.
+
+**Not done, named for later.** A task without its `Task` object
+(`async()` + `await()` is unchanged here: its task never waits),
+`select()` in C, the tables of `parked.c` (700 of the round trip's
+3,475), the clock read at each resume, and a short look before a PHP
+thread sleeps after it handed work to another PHP thread.

@@ -5204,3 +5204,51 @@ PHP around the call (the array of cases, the array of the answer: 786 in
 `zend_hash_next_index_insert` alone) and two fiber switches. A select
 that waits on the thread's own stack still goes through an `async()`
 task.
+
+## 76. `Cairo\Sync\Mutex` and `Semaphore`: a lock that is free costs no PHP call
+
+[cairophp/cairo#319](https://github.com/cairophp/cairo/pull/319)
+
+**Why.** The tasks of a thread change places at a wait, so a step that
+waits in the middle needs a lock, and the new concurrency API has Go's:
+`Mutex`, `Semaphore`, `Once`, `Cond`. The question for this log is what a
+lock costs, since code takes one on every pass through the step it
+guards, and nearly always finds it free.
+
+**The change.** The state of a mutex and of a semaphore is C, in the
+class each extends, as a channel's is: the free permits, who holds how
+many, and the waits in the order they came. A lock that is free is one
+internal method and no wait. A task that ends with a lock has it given
+back from C, because a request stopped at its deadline runs no `finally`.
+`Once` and `Cond` are PHP on the mutex.
+
+**Options.** A mutex written in PHP on a `Channel` of one place: 54 ns
+for lock and unlock against 27, and it has no owner, so nothing gives it
+back for a task that is gone, and no order for a semaphore's waits that
+ask for several permits. A lock kept in Go: every `lock()` and `unlock()`
+would be a call into Go, 95 to 115 ns each on the fastest way this log
+has for one (step 37) against 27 for the pair, and the wait would still
+park its fiber in C. Giving a task's locks back from PHP (`Context::finish()`):
+a PHP call for every task, where the hook in C is a load and a branch.
+
+**Measured.** Cloud VM, 4 CPUs, PHP 8.6.1, one PHP thread, PHP as a
+library, a script of `cairo php`. Instructions by callgrind, times the
+best of five rounds.
+
+| Operation | Instructions | Time |
+|---|---:|---:|
+| `lock()` + `unlock()`, free, with the loop around them | 539 | 27 ns |
+| `with(fn)` of a closure that does nothing | 882 | 52 ns |
+| `acquire()` + `release()` of a semaphore | | 31 ns |
+| A lock handed between two tasks that wait for it (unlock, the grant, one switch) | 2,057 | 222 ns |
+| For scale: a channel round trip between two fibers (two switches) | 3,523 | |
+| A mutex in PHP on `Channel(1)`, lock + unlock | | 54 ns |
+
+What it costs the code that takes no lock: a task of `go()` with a
+`WaitGroup` was 11,630 instructions and is 11,750. The 120 are the look
+for locks to give back at the two places where a fiber lets go of its
+context (35 in the hook itself).
+
+**Not done, named for later.** Locks, maps and counters that all threads
+share, by a name: the next step, where the cost that counts is the copy
+of a value between threads.

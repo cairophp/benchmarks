@@ -5113,3 +5113,94 @@ not measured again.
 `select()` in C, the tables of `parked.c` (700 of the round trip's
 3,475), the clock read at each resume, and a short look before a PHP
 thread sleeps after it handed work to another PHP thread.
+
+## 74. `go()` and the groups: tasks as Go has goroutines, at the cost of `async()`
+
+[cairophp/cairo#318](https://github.com/cairophp/cairo/pull/318), its
+first commit
+
+**Why.** The new concurrency API starts a task with `go()`, which returns
+nothing: results go on a channel, and a `Sync\WaitGroup` or a
+`Sync\Group` waits. The question for this log is what such a task costs
+beside one of `async()` with `await()`.
+
+**The change.** A task of `go()` is the job of its fiber itself
+(`Internal\Spawned`), as a `Task` of `async()` is: no closure around it.
+A group is told of each task's end through a method of an internal
+interface, not through a closure for each task.
+
+**Options.** A closure for each task of a group: 12,671 instructions for
+`$wg->go()` with `wait()`, against 11,794 with the method. A constructor
+that promotes readonly properties for the task's own fields: 11,297 for a
+`go()`, against 10,270 with plain properties that have a default.
+
+**Measured.** Cloud VM, 4 CPUs, PHP 8.6.1, one PHP thread, PHP as a
+library. Instructions of one operation (callgrind):
+
+| Operation | Instructions |
+|---|---:|
+| `go()`, the task never waits | 10,270 |
+| `async()` + `await()`, the task never waits | 10,900 |
+| `$wg->go()` with `$wg->wait()` | 11,620 |
+| A task that sleeps once, `async()` + `await()` | 17,430 |
+| A task that sleeps once, `$wg->go()` + `wait()` | 18,590 |
+
+Parity, and no cut: this step is the API and its rule for a task that
+fails.
+
+**Not done, named for later.** The cheaper task (candidate 98): most of
+the 10,000 instructions are the task's context and the fiber's start in
+PHP, which is a cut in C. Candidate 103: the private constructor
+properties of `Cairo\Context` that are not readonly, about 280
+instructions a context.
+
+## 75. `select()` checks its cases and waits in C
+
+[cairophp/cairo#318](https://github.com/cairophp/cairo/pull/318), its
+second commit
+
+**Why.** After step 73 a round trip between two fibers on a channel was
+3,655 instructions and the same trip through `select()` 41,163: the wait
+was a loop in PHP, with an `Internal\Waiter` object for each wait, a case
+of it in a hash table on each channel, and a second pass that took the
+cases off. Go's `select` on the same machine is twice a plain channel
+operation, not eleven times.
+
+**The change.** `cairo_select()` in `internal/core/select.c`: C reads the
+cases, draws the order they are tried in from a sequence of the thread's
+own, does the first that can go, and otherwise parks the fiber once with
+a node of every case on its channel under one wait id. The first case's
+node says whether the select went, and a channel passes over a case of a
+select that did. A channel no longer frees a wait or a waiter's value:
+the fiber that waited does once it runs again, so the set-aside list that
+kept a destructor out of the middle of a channel operation is gone. Each
+case holds its channel and the value it sends for the length of the call.
+
+**Options.** Keeping the PHP loop and making its parts cheaper: the loop,
+its object and its tables were three quarters of the cost. A struct of
+its own for the select in place of the flag in the first node: one more
+allocation. `mt_rand()` for the order: it draws from the app's seeded
+sequence. More in `channel.c`: past 900 lines.
+
+**Measured.** Same machine and build as step 74. Instructions of a round
+trip between two fibers through `select()` with two cases on each side
+(callgrind): 41,163 to 11,858. A plain channel round trip: 3,557 before
+and 3,533 now.
+
+Wall ns, both builds once a round in turned order, the three rounds:
+
+| Operation | Before | Now |
+|---|---:|---:|
+| Round trip through `select()`, two cases on both sides | 2,606 / 2,667 / 2,747 | 930 / 766 / 898 |
+| Channel round trip between two fibers | 368 / 359 / 355 | 353 / 295 / 348 |
+| `sleep(0)` among 64 fibers | 216 / 179 / 218 | 225 / 226 / 219 |
+| `async()` + `await()` | 655 / 587 / 708 | 672 / 596 / 704 |
+
+Go's `select` with two cases on both sides, measured for step 72 on the
+same machine: about 630 ns.
+
+**Not done, named for later.** What is left of the 11,858 is mostly the
+PHP around the call (the array of cases, the array of the answer: 786 in
+`zend_hash_next_index_insert` alone) and two fiber switches. A select
+that waits on the thread's own stack still goes through an `async()`
+task.

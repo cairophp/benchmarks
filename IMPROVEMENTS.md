@@ -4930,3 +4930,58 @@ page, which this machine cannot show in requests a second and the profile
 can. A small page on Cairo is still mostly Go's HTTP server (net/http
 about 11 µs, the kernel's send about 10): these two were what could go
 without touching that.
+
+## 71. A move between two worlds reads less and frees nothing
+
+[cairophp/cairo#305](https://github.com/cairophp/cairo/pull/305)
+
+**Why.** Not a search for speed: `worlds.c` was written again on the layer
+that says who frees what in Cairo's C (`own.h`), and the move of the
+values at a switch between the fibers of two worlds (`Cairo\World`) was
+the part that had to be right where no code may run. Counted afterwards,
+a move costs a quarter to a third fewer instructions than it did.
+
+**The change.** The scan takes the slots, the declared values and their
+common count once, so its loop keeps no check of an index: six
+instructions for a slot that holds its declared value. What a move does
+seldom is in functions of its own. A world's two lists get their room
+together, so a push in the move never grows one. A declared copy leaves
+its slot with a verb of the layer that counts one less and frees nothing
+(`val_unshare()`), where PHP's drop was called for each.
+
+**Options.** A slot that holds an expression taken for the declared value,
+which would skip its copy: it changes which world evaluates an expression.
+A checked index into each list, as the layer has by default: a check a
+slot, which the compiler keeps where two lists go by one index. The move left as it was, by hand under `unsafe_`: no
+gain, and the file would stay off the layer.
+
+**Measured.** Instructions (callgrind, PHP 8.6.1, a script of `cairo php`,
+binaries built as a release is, 300 classes with 1,800 statics, main
+against the change), for one move:
+
+| Case | Before | Now |
+|---|---:|---:|
+| Two worlds take turns, 40 statics changed in each | 32,808 | 24,021 |
+| Tasks start and end in a world, no static changed | 31,562 | 20,766 |
+
+The switch observer, the guard around it and the binding of a fiber to
+its world are the same to the instruction. What runs once costs more: a
+new slot 114 instructions where it was 49 (a reserve for each of its
+lists): 205,373 for the 1,800 statics where it was 88,323.
+
+In a server (cloud VM, 4 CPUs, native glibc build, PHP 8.6.1, fiber mode,
+the same 300 classes loaded), the server's CPU for a request, main and the
+change in turns, each measurement over 100,000 requests on 8 connections,
+median and range of 12 in µs:
+
+| Page | Before | Now |
+|---|---:|---:|
+| Five bytes, no world | 65 (63 to 72) | 65 (62 to 71) |
+| A request in a world of the thread's: 40 statics changed, one sleep | 109 (106 to 150) | 107 (104 to 138) |
+| The same in a new world for each request | 109 (106 to 112) | 105.5 (104 to 110) |
+| Four tasks in a request's world, each sleeps once | 150.5 (144 to 168) | 136 (131 to 148) |
+
+No request failed. The page with tasks gains most because each task that
+ends is unbound from its world, which is a move out to the thread's own
+values and one back: two moves a task that change nothing. Those moves
+are still made; not making them is a candidate of its own.

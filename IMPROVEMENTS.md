@@ -4985,3 +4985,54 @@ No request failed. The page with tasks gains most because each task that
 ends is unbound from its world, which is a move out to the thread's own
 values and one back: two moves a task that change nothing. Those moves
 are still made; not making them is a candidate of its own.
+
+## 72. Cairo's C reads PHP's globals through a thread-local pointer
+
+[cairophp/cairo#316](https://github.com/cairophp/cairo/pull/316)
+
+**Why.** A count of the instructions of one fiber switch (callgrind, a
+channel round trip between two fibers, which is two waits and two
+wake-ups): 1,080 of 5,639 were `tsrm_get_ls_cache()` and the
+`pthread_getspecific()` it calls. Every `EG()`, `CG()` or `SG()` in
+Cairo's C was that call, because Cairo's C was compiled without
+`ZEND_ENABLE_STATIC_TSRMLS_CACHE`, which PHP's own code and every
+extension that PHP loads are compiled with.
+
+**The change.** Both builds set the macro in `CGO_CFLAGS`. Where PHP is
+linked into the binary, the pointer is PHP's own, which PHP sets for each
+thread. Where PHP is a library of its own, `libphp.so` keeps that pointer
+to itself, so the build also sets `ZEND_COMPILE_DL_EXT` and the binary has
+a pointer of its own (`internal/core/tsrm_cache.c`), set wherever a thread
+gets its globals and cleared where it gives them back.
+
+**Options.** The flag in the `#cgo` lines of the Go files: the build whose
+PHP is a library needs a second macro that only its build script knows.
+The pointer kept by hand in each hot function: many edits, again for each
+new function.
+
+**Measured.** Cloud VM, 4 CPUs, PHP 8.6.1, one PHP thread, main (88a53fb)
+against the change, every build once a round in turned order, the three
+rounds, wall ns of one operation:
+
+| Operation | PHP linked in, before | Now | PHP as a library, before | Now |
+|---|---:|---:|---:|---:|
+| Channel round trip between two fibers | 500 / 466 / 477 | 384 / 385 / 399 | 493 / 552 / 494 | 428 / 400 / 402 |
+| `sleep(0)` among 64 fibers | 352 / 318 / 323 | 298 / 290 / 304 | 338 / 337 / 341 | 335 / 299 / 299 |
+| `async()` + `await()` | 630 / 573 / 571 | 532 / 531 / 534 | 637 / 621 / 639 | 630 / 569 / 555 |
+| A pair of raw fiber switches | 121 / 104 / 108 | 86 / 82 / 84 | 116 / 119 / 116 | 101 / 93 / 92 |
+
+Instructions of the round trip: 5,639 to 4,655 with PHP linked in, 5,584
+to 4,797 with PHP as a library. Go's channel round trip on the same
+machine in the same hour: 335 to 355 ns.
+
+A hello page under load (2 PHP threads, 1, 4 and 16 connections) is inside
+the machine's noise of about 7% either way. A test page that starts 8
+tasks which each send 4 values on a channel: 328,000 instructions for its
+body to 308,000. A page of a framework switches a few times a request and
+was not measured again.
+
+**Not done, named for later.** A fiber that starts to wait switching
+straight to the next ready fiber (3,642 instructions for the round trip
+as test code), the waits of `sleep()` and `await()` in C, `select()` in
+C, and a short look before a PHP thread sleeps after it handed work to
+another PHP thread (a lone `offload()` 28 µs to 2.5).

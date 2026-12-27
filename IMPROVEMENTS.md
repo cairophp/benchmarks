@@ -5039,7 +5039,7 @@ another PHP thread (a lone `offload()` 28 µs to 2.5).
 
 ## 73. A fiber that waits switches straight to the next one, a sleep parks from C
 
-cairophp/cairo, the pull request after #316 (step 2 of the switch work)
+[cairophp/cairo#317](https://github.com/cairophp/cairo/pull/317)
 
 **Why.** After step 72, the instructions of a channel round trip between
 two fibers (4,450, two waits and two wake-ups) were mostly the switches

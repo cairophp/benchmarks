@@ -5827,3 +5827,10 @@ other order, a page took 574 us and not 617, the API 631 and not 642
 requests, 13.9 million uses of a property, none reported, memory flat at
 105 MB. An app on Slim with PHP-DI, Twig and Monolog, and one Symfony kernel
 that all requests share: only the mistakes that were planted are reported.
+
+Those are the apps that were measured. A review found correct code that was
+reported here too, a service that sets what it uses at each step (step 83),
+and it is fixed: 184,000 requests of the Symfony app then, none reported. The
+fix adds nothing that shows: the page 577 us before it and 573 after, the API
+607 and 602 (means of 3 rounds, on a day when the machine was slower than in
+the table).

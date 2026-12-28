@@ -5348,3 +5348,66 @@ made with `new`: a name is for what crosses threads.
 ended by a task's failure (`Context::fail()` ends what is parked on the
 thread, and an operation in Go runs to its end): the docs say to give
 such a wait a timeout.
+
+## 79. Named locks, `Once::value()` and an `Atomic` of a float or a bool
+
+**What.** `Mutex::named()`, `Semaphore::named()` and `Once::named()` are
+one for every PHP thread of a server. Go has the permits and the line of
+those that wait, the longest wait first. C keeps what it keeps for a
+thread's own lock, which task of the thread holds how many, so `with()`,
+the give-back of a task that ends and the order of a release are the code
+of step 76, which then tells Go. A step that can go at once is one direct
+call into Go, and only a wait is a Go operation. `Once::value()` returns
+what its function returned, and a named one keeps that value in Go for
+every thread. An `Atomic` holds an int, a float or a bool: its 64 bits
+are the int, the float's own bits, or 1 and 0.
+
+**Options.** The holds in Go as well, by task: a call into Go for every
+question that C answers from a list today (whose is it, what does a task
+still hold as it ends), and Go's rule that anybody may unlock would then
+hold across threads; not taken, and a named lock is released on the
+thread that took it. The whole lock in shared memory with atomics in C
+(about 20 ns a step): the line of waits, its order and the release of a
+request that died would be code of our own. A holder for each task
+instead of each PHP request: more numbers drawn, and nothing gained,
+because C already knows the task. The holders under a mutex: every step
+of every thread took it; they are a `sync.Map`, read with no lock. A
+table of atomics for each type: three name spaces for one class; the kind
+goes with the step instead, and Go refuses a step of another kind.
+
+**Measured.** Cloud VM, 4 CPUs, PHP 8.6.1, a script of `cairo php`,
+several runs of 200,000 calls each; every line includes the call of the
+closure that the loop makes (about 11 ns).
+
+| Step | A thread's own | Named |
+|---|---:|---:|
+| `Mutex` `lock()` + `unlock()` | 41 to 52 ns | 280 to 370 ns |
+| `Mutex` `with(fn)` | 62 to 99 ns | 335 to 390 ns |
+| `Semaphore` `acquire()` + `release()` | 44 to 70 ns | 300 to 334 ns |
+| `tryLock()` + `unlock()` | | 290 to 330 ns |
+| `Once::value()` after the first call | 46 to 52 ns | 46 to 48 ns |
+| A lock handed between two tasks of one thread | 750 to 950 ns | 12,200 to 16,000 ns |
+
+| `Atomic` | int | float | bool |
+|---|---:|---:|---:|
+| `load()` | 104 to 116 ns | 97 to 108 ns | 103 to 109 ns |
+| `add()` | 102 to 110 ns | 109 ns | |
+| `swap()` | | | 110 to 127 ns |
+
+The ranges are the runs of the script on a machine whose runs differ. A
+named pair is two direct calls into Go (about 100 ns each) and C's own
+list of who holds what. A named `Once` costs what a thread's own costs
+once the thread has read the value, because each thread keeps its copy.
+The last line of the first table is two tasks of ONE thread that take a
+lock in turns with nothing else to run: each hand-over is a Go operation
+and the wake-up of a thread that went to sleep, this log's 12 to 13 µs.
+Two threads that are both at work find each other awake. A lock between
+the tasks of one thread stays the one made with `new`: a name is for a
+rule that is the server's. An `Atomic` costs the same for the three
+types: the type is checked in C and the kind in Go, on values that are
+there already.
+
+**Not built.** A wait for a named lock is not ended by a task's failure,
+as a named channel's is not: the docs say to give such a wait a timeout.
+The try and the release straight from C with no direct call (the lock in
+shared memory): the second option above.

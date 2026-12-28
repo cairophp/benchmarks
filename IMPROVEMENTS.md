@@ -5792,3 +5792,45 @@ task is over costs the same.
 The check itself: 0.2 to 0.9 ms for a stuck request of a Symfony app that
 had rendered a page (1,500 to 4,200 values). A request that waits for
 another one on purpose is checked after 1 s, 2, 4 and then every 64 s.
+
+## 85. What it costs to watch the properties of shared objects
+
+**What.** Not a cut: the race detector (step 83) now watches the properties
+of objects that more than one task uses, beside the statics. This is what
+that adds, with `cairo serve --race` alone. Without the flag none of it runs.
+
+**How it stays affordable.** A page uses object properties many times more
+often than statics, and nearly all of those objects are the request's own.
+The detector first asks whose an object is, by its number in a list, and
+notes nothing for one that a single task has.
+
+**Measured.** CPU microseconds a request, a Symfony app (Twig, validator,
+serializer) without waits, medians of 3 interleaved rounds of 2 s, cloud VM
+with 4 CPUs, PHP 8.6.1:
+
+| Server | Page | API |
+|---|---|---|
+| Default (the JIT is on) | 257 | 282 |
+| The JIT off, no detector | 332 | 348 |
+| The detector with statics alone | 352 | 356 |
+| The detector with statics and objects | 515 | 495 |
+
+So a page takes about twice the CPU of a server without the detector, and
+about 1.5 times the CPU of the detector with statics alone.
+
+**One cut inside it, kept.** A read looked for its request's own note before
+it had asked whether any request had ever set the property. Asked in the
+other order, a page took 574 us and not 617, the API 631 and not 642
+(4 rounds, in a set where the machine was slower).
+
+**False reports.** The Symfony app under load with waits: over 59,000
+requests, 13.9 million uses of a property, none reported, memory flat at
+105 MB. An app on Slim with PHP-DI, Twig and Monolog, and one Symfony kernel
+that all requests share: only the mistakes that were planted are reported.
+
+Those are the apps that were measured. A review found correct code that was
+reported here too, a service that sets what it uses at each step (step 83),
+and it is fixed: 184,000 requests of the Symfony app then, none reported. The
+fix adds nothing that shows: the page 577 us before it and 573 after, the API
+607 and 602 (means of 3 rounds, on a day when the machine was slower than in
+the table).

@@ -5752,3 +5752,43 @@ fix the Symfony app was asked 265,000 times at 16 connections, none was
 reported, and the CPU of a request was 345 µs before it and 345 after for
 the page, 358 and 375 for the API (the runs of one binary were up to 12%
 apart).
+
+## 84. What it costs to see that a request is stuck
+
+**What.** Not a cut: a request whose tasks all wait for one another is now
+ended with an error that names the places (Go's "all goroutines are
+asleep"). This is what the waits and the check cost.
+
+**How it is known.** A wait that only another task can end says what it
+waits for, in the frame of the function that parks the fiber. The thread's
+loop looks once a second at most, and only while such a wait is there. A
+request that slept through a whole look is checked: every reference is
+followed from its sleeping fibers and counted, as PHP's cycle collector
+does.
+
+**Measured.** Instructions a round (callgrind, cloud VM, PHP 8.6.1), before
+and after:
+
+| Script | Before | After |
+|---|---|---|
+| Channel round trip between two fibers | 3,302 | 3,406 |
+| `go()` and a channel | 11,245 | 11,209 |
+| `go()` and `WaitGroup::wait()` | 18,436 | 19,349 |
+| `async()` and `await()` | 10,940 | 10,917 |
+| Sleep among 64 fibers | 1,755 | 1,816 |
+| Lock and unlock | 564 | 560 |
+| `select()` with two cases | 11,750 | 11,812 |
+
+Of the channel's 104 about 18 are this change and the rest is Go's runtime,
+which differs from run to run. The `WaitGroup` pays for another change that
+came with it: `wait()` asks after its wait whether a task of the request
+failed (cairophp/cairo#323).
+
+An `await()` that has to wait says what it waits for since a review of the
+change found that tasks which only wait for one another's end were never
+seen: 57 ns more (1,765 to 1,822 ns a task, the best of 7 rounds). One whose
+task is over costs the same.
+
+The check itself: 0.2 to 0.9 ms for a stuck request of a Symfony app that
+had rendered a page (1,500 to 4,200 values). A request that waits for
+another one on purpose is checked after 1 s, 2, 4 and then every 64 s.

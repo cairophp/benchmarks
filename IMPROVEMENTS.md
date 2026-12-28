@@ -5743,6 +5743,16 @@ connections for 36 s: 248,000 requests, none reported, memory between 116
 and 117 MB. With a race written into its controller, that race is reported
 with its three lines and the server ends with status 66.
 
+That is this app, and no proof for others. A review found correct code that
+was reported: a task that sets a static and uses it at each step (a locale,
+a tenant), with waits between the steps, also under a `Mutex`. That is fixed.
+What stays is a read, a wait and an assignment that has nothing to do with
+what was read: the detector cannot see what a value was made of. With the
+fix the Symfony app was asked 265,000 times at 16 connections, none was
+reported, and the CPU of a request was 345 µs before it and 345 after for
+the page, 358 and 375 for the API (the runs of one binary were up to 12%
+apart).
+
 ## 84. What it costs to see that a request is stuck
 
 **What.** Not a cut: a request whose tasks all wait for one another is now

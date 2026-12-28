@@ -5479,3 +5479,226 @@ a debug build under the address sanitizer too, where no look catches.
 
 **Not built.** A request thread that looks for its own answer from Go
 (candidate 102) is its own step.
+
+## 81. The tables of the parked waits, and the clock of a wait (candidates 96 and 95)
+
+**What.** A fiber that waits is written into two tables of its thread: by
+the id of its wait, for whoever wakes it, and by its request, for whoever
+ends the request's context. The second one was a hash table entry that the
+first wait of a request added and its last wait deleted, and a fiber that
+waits alone, as each side of a channel does, is the first and the last wait
+of its request every time. A request's waits are now a list under a small
+struct that stays in the table when the last wait has left, so the next
+wait of the request finds it there (the one that was asked for last without
+a lookup). The structs of requests that wait no more are dropped once they
+are more than 64 and more than half of all of them.
+
+A wait under a deadline also read the clock before it began, to throw at
+once when the deadline was past: 25 ns here, twice for a round trip. It now
+asks the reading that the thread took when the fiber got the thread, which
+the time slices and the blocking detector already need. A fiber that
+computed past its deadline since then begins its wait with a timer that is
+due, and the thread's next turn ends it with the deadline's exception.
+After a wait the clock is read as before.
+
+Two smaller ones: the timer of a wait that ended early is taken off the
+heap with it when it is the last of the heap's list (a leaf, so the heap
+stays one), which is where the timer of a wait under one deadline that
+began last is, and the loop hands the reading of the clock that it took for
+its turn to the timers, which read it again.
+
+**Options.** For the request's waits: (a) the table entry added and deleted
+for each wait, as it was; (b) the struct that stays, with the sweep above:
+one allocation for a request that waits, freed by the sweep or with the PHP
+request; (c) a pointer to the list in the `Cairo\Context` object: no table,
+but C would keep a pointer of its own in a PHP object, which the layer has
+no owner for. (b) was taken.
+
+For the deadline: (a) the clock, as it was; (b) the coarse clock
+(`CLOCK_MONOTONIC_COARSE`, 4.5 ns here): its step is 4 ms on this kernel, so
+a deadline would be seen up to 4 ms late, and a timer covers that anyway;
+(c) the thread's own stamp: no read at all, and the timer covers the rest.
+(c) was taken.
+
+**Measured.** Cloud VM, 4 CPUs, PHP 8.6.1 native build. Instructions for a
+round (callgrind, which does not count the kernel's clock code in the
+vDSO), `cairo php` on one thread:
+
+| Case | Before | After |
+|---|---|---|
+| A round trip between two fibers on a channel | 3,589.8 | 3,284.5 |
+| The same in a context with a deadline | 3,755.5 | 3,471.3 |
+| A sleep of no time among 64 fibers | 1,814.7 | 1,772.2 |
+
+Of the round trip's 305, by function: `zend_hash_index_add_new` 96 to
+none, `zend_hash_index_del` 216 to 114, `zend_hash_index_find` 52 to 36,
+`begin()` 174 to 156, `unlist()` 80 to 62, and the check of the context 65
+to 49. Under a deadline the clock is read twice a round trip where it was
+read four times.
+
+Wall time on the timing page of the switch-cost kit (`/ops`), a server with
+one PHP thread, five rounds of each binary in turn, each round's ns for one
+operation, sorted:
+
+| Case | Before | After |
+|---|---|---|
+| Round trip | 301, 304, 354, 365, 368 | 278, 278, 279, 301, 344 |
+| Round trip under a deadline | 357, 361, 423, 428, 451 | 292, 293, 317, 352, 366 |
+| Sleep among 64 fibers | 190, 193, 217, 228, 232 | 185, 187, 194, 206, 234 |
+| Sleep among 64 fibers under a deadline | 235, 239, 268, 277, 289 | 209, 210, 234, 236, 260 |
+
+The machine is noisy (the rounds of one binary differ by a fifth), so the
+instruction counts are the measure and the times only say that they go the
+same way.
+
+**How it is held.** `test/late_waits_test.go`: a `recv()`, a `send()`, a
+sleep, a `select()` and a `lock()` that begin 20 ms past their deadline all
+throw the deadline's exception within 15 ms, in a script and in a server
+with time slices and without; 300 requests that each wait once, one after
+the other on one thread, and then 50 that sleep 300 ms together; and
+sleepers of 1 to 20 ms that wake in order and never early while 2,000
+round trips under the same deadline put timers on the heap and take them
+off. The fatal-error tests of a wait that begins hold as before: a wait is
+still written into the tables last.
+
+**Not taken, with what was measured.**
+
+- *The resume stamp without a clock read.* Each fiber that gets the thread
+  is stamped with the time (`cairo_loop_resumes()`), which is the other two
+  clock reads of a round trip. A throwaway build that did not read the clock
+  there ran the round trip in 3,407.0 instructions against 3,589.8, and each
+  read is 25 ns that callgrind does not count. Every way to drop the read
+  makes the stamp wrong: the coarse clock is up to 4 ms off where a time
+  slice is 5 ms, so a slice could end after 1 ms and the blocking detector
+  would name the wrong fiber; one stamp shared by the fibers of a hand-off
+  chain blames the last fiber for the time of the first; a counter of turns
+  says that a fiber changed but not since when, which the slice's timer
+  needs. `rdtsc` is 14 ns here against 25, for code of one architecture.
+  Left as it is.
+- *The table of waits by id.* It is still 258 of the round trip's 3,284
+  instructions (`zend_hash_index_add` 108, `zend_hash_index_del` 114,
+  `zend_hash_index_find` 36). A table of slots with the slot's number in the
+  id would be a hash table written by hand, for ids that must stay unique
+  for the thread's life (a timer left behind names its wait by id), and a
+  pointer in the place of the id would let a late wake-up write to a stack
+  that is gone. Not built.
+
+## 82. A request that looks for its own answer (candidate 102)
+
+**What.** The answer of a request crosses three parties that sleep. The PHP
+thread queues it for Go and writes a descriptor. One goroutine, which
+waits on that descriptor in Go's poller, wakes, takes the queue and sends
+the answer to the channel of the request. The request's goroutine wakes
+from that channel. On a server with one request in flight every one of
+them is asleep when its turn comes, and a small page spent a third of its
+time there.
+
+The goroutine of a request now does not sleep at once. For up to 50 µs it
+has the place of the collecting goroutine: it reads where the queue begins
+straight from C's memory, hands on whatever is there by the same loop the
+collecting goroutine runs (its own answer, and any other message), and
+then gives the place back. No thread writes the descriptor meanwhile, so
+the collecting goroutine sleeps through it.
+
+Three rules keep it to where it pays:
+
+- Only the one call in flight looks: no other call on its thread, and none
+  on any other request thread.
+- Only while two CPUs are free beside the threads that run PHP: the
+  goroutine that looks keeps a CPU busy.
+- A look that caught nothing leaves the next one out, then 2, 4, up to 16.
+  A look that caught its answer starts again from none.
+
+A request that waited for a thread in C's queue never looks.
+
+**Options.** (a) As it was. (b) The look above, with the engine-wide rule:
+taken. (c) A look for every call that is alone on its thread, whatever the
+other threads hold: more answers at two connections, a worse tail at four.
+(d) (b), ending the look as soon as another call's answer was handed on:
+no gain. (e) `runtime.Gosched()` in the spin: no gain. (f) One cgo call for
+each turn of the spin, with no read of C's memory from Go: about 5% more
+CPU a request at four connections. (g) No rule about free CPUs: slower on
+a machine of two CPUs. (h) A look of 20 µs caught too few answers, and one
+of 100 µs no more than 50.
+
+**Measured.** Cloud VM, 4 CPUs, PHP 8.6.1 native build, wrk pinned to one
+CPU, medians of 4 rounds of 3 s. "Off" and "look" are ONE binary with a
+switch that only the measuring build has, because two builds of the same
+code differ by up to 6% here.
+
+A page that only prints, 4 CPUs, 2 PHP threads:
+
+| Connections | | Requests/s | Median | 99th pct | CPU a request | Thread sleeps a request |
+|---|---|---|---|---|---|---|
+| 1 | off | 9,956 | 94 µs | 198 µs | 146.9 µs | 7.35 |
+| 1 | look | 14,611 | 64 µs | 156 µs | 106.0 µs | 4.58 |
+| 2 | off | 18,724 | 102 µs | 229 µs | 97.3 µs | 3.92 |
+| 2 | look | 21,216 | 85 µs | 276 µs | 87.9 µs | 2.92 |
+| 4 | off | 31,278 | 121 µs | 318 µs | 71.0 µs | 2.48 |
+| 4 | look | 32,716 | 114 µs | 323 µs | 69.7 µs | 2.30 |
+| 16 | off | 75,242 | 190 µs | 774 µs | 37.8 µs | 0.61 |
+| 16 | look | 74,860 | 194 µs | 694 µs | 37.7 µs | 0.67 |
+
+A page of about 200 µs of PHP (tasks and a channel), same server:
+
+| Connections | | Requests/s | Median | CPU a request |
+|---|---|---|---|---|
+| 1 | off | 2,352 | 402 µs | 475.5 µs |
+| 1 | look | 2,414 | 393 µs | 471.9 µs |
+| 4 | off | 8,532 | 464 µs | 285.7 µs |
+| 4 | look | 8,640 | 456 µs | 285.6 µs |
+| 16 | off | 8,386 | 1.91 ms | 286.0 µs |
+| 16 | look | 8,340 | 1.93 ms | 291.1 µs |
+
+Smaller and larger servers, the page that only prints:
+
+| Server | Connections | | Requests/s | Median | 99th pct | CPU a request |
+|---|---|---|---|---|---|---|
+| 2 CPUs, 2 threads | 1 | off | 11,235 | 86 µs | 158 µs | 110.7 µs |
+| 2 CPUs, 2 threads | 1 | look | 11,288 | 86 µs | 154 µs | 110.8 µs |
+| 2 CPUs, 2 threads | 4 | off | 30,975 | 123 µs | 568 µs | 56.2 µs |
+| 2 CPUs, 2 threads | 4 | look | 31,144 | 122 µs | 452 µs | 55.5 µs |
+| 1 CPU, 1 thread | 1 | off | 14,994 | 65 µs | 628 µs | 57.9 µs |
+| 1 CPU, 1 thread | 1 | look | 14,563 | 68 µs | 710 µs | 60.7 µs |
+| 4 CPUs, 4 threads | 1 | off | 10,427 | 92 µs | 159 µs | 141.8 µs |
+| 4 CPUs, 4 threads | 1 | look | 15,142 | 62 µs | 128 µs | 101.6 µs |
+| 4 CPUs, 4 threads | 4 | off | 33,368 | 114 µs | 254 µs | 69.3 µs |
+| 4 CPUs, 4 threads | 4 | look | 32,396 | 114 µs | 324 µs | 72.0 µs |
+| 4 CPUs, 4 threads | 16 | off | 74,038 | 192 µs | 766 µs | 40.6 µs |
+| 4 CPUs, 4 threads | 16 | look | 72,002 | 198 µs | 750 µs | 41.8 µs |
+
+On one and two CPUs the rule about free CPUs lets nothing look, so the two
+columns are the same code path and their difference is the noise of this
+machine (3% on one CPU). With 4 threads at 4 and 16 connections the rounds
+of one column spread wider than the columns differ (16 connections: 68,799
+to 77,294 with the look, 72,254 to 74,700 without).
+
+**What it costs.** The tail at a few connections. A request that is alone
+for a moment looks, another request comes in during the look, and its
+answer is handed on by a goroutine that then goes on looking. At two
+connections the 99th percentile was 229 µs without the look and 276 with
+it, and with 4 threads at four connections 254 and 324, for the same or
+more answers a second.
+
+**The rules, measured.** Same server (4 CPUs, 2 threads), the page that
+only prints:
+
+| Rule | 2 connections, requests/s | 4 connections, 99th pct |
+|---|---|---|
+| No look | 19,692 | 261 µs |
+| (c) every call alone on its thread | 22,020 | 356 µs |
+| (b) the one call in flight | 21,340 | 308 µs |
+
+(d) against (b), 6 rounds: two connections 20,851 against 21,431 requests a
+second, four connections 32,946 against 32,166 (no look: 18,939 and
+32,250).
+
+(g), 2 CPUs with 2 PHP threads, one connection, 6 rounds: 11,037 requests a
+second on the build before this step, 10,926 with the look switched off,
+10,827 with the rule and 10,191 without it.
+
+**Tests.** `internal/core/look_test.go` has the back-off and the rule of
+the free CPUs. `test/look_test.go` asks a server for 400 answers one after
+another and 400 at once, short ones and ones of 2 KiB and more, which Go
+is lent, while its threads are replaced every 60 requests, in the three
+modes, and a server built with Go's race detector passes it.

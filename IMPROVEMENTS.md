@@ -5834,3 +5834,40 @@ and it is fixed: 184,000 requests of the Symfony app then, none reported. The
 fix adds nothing that shows: the page 577 us before it and 573 after, the API
 607 and 602 (means of 3 rounds, on a day when the machine was slower than in
 the table).
+
+## 86. What `defer()` costs
+
+**What.** Not a cut: `Cairo\defer($fn)` runs a call when the function it is
+written in ends, as in Go, also where a request is stopped at its deadline
+and PHP runs no `finally`. PHP's compiler writes the call as one on an
+object that a hidden variable of the function holds, and gives the function a
+`finally` that runs the calls. Where PHP runs no `finally` the object's
+destructor does. This is what a function pays that defers, and what PHP's
+compiler pays for the look at each file.
+
+**Measured.** Nanoseconds a call of a function that returns its argument,
+the best of 9 rounds of 300,000, cloud VM with 4 CPUs, PHP 8.6.1:
+
+| The function | Interpreter | opcache and its JIT |
+|---|---|---|
+| Nothing to clean up | 37 | 25 |
+| `try` and `finally` around it | 57 | 56 |
+| An object made for its destructor | 266 | 244 |
+| One `defer()` | 363 | 317 |
+| One `defer()` with an argument | 611 | 512 |
+| Three `defer()` | 769 | 700 |
+
+So the first `defer()` of a call costs about 0.33 us, and each one after it
+about 0.2. The first version had the destructor alone, which let the
+function's parameters go before its deferred calls ran, and cost more: one
+`defer()` 408 and 360, three 812 and 747, in the same run. A file, a lock or a query costs more than that, and a loop that
+runs a million times a second is no place for it. A function that defers
+nothing runs the code it ran before.
+
+**Compiling.** The 1,984 PHP files (8.1 MB) of a Symfony app's vendor
+folder, medians of 12 rounds in random order: 519 ms before and 521 with the
+change, which is the noise. A file without the word `defer` is only searched
+for it, and 20 of these files have it.
+
+**Not built.** The object could be a class in C instead of PHP (candidate
+106): it would save three PHP calls for a `defer()`. Not measured.

@@ -5812,3 +5812,37 @@ other order, a page took 574 us and not 617, the API 631 and not 642
 requests, 13.9 million uses of a property, none reported, memory flat at
 105 MB. An app on Slim with PHP-DI, Twig and Monolog, and one Symfony kernel
 that all requests share: only the mistakes that were planted are reported.
+
+## 86. What `defer()` costs
+
+**What.** Not a cut: `Cairo\defer($fn)` runs a call when the function it is
+written in ends, as in Go, also where a request is stopped at its deadline
+and PHP runs no `finally`. PHP's compiler writes the call as one on an
+object that a hidden variable of the function holds, and the calls run as
+that variable goes. This is what a function pays that defers, and what
+PHP's compiler pays for the look at each file.
+
+**Measured.** Nanoseconds a call of a function that returns its argument,
+the best of 9 rounds of 300,000, cloud VM with 4 CPUs, PHP 8.6.1:
+
+| The function | Interpreter | opcache and its JIT |
+|---|---|---|
+| Nothing to clean up | 42 | 25 |
+| `try` and `finally` around it | 60 | 58 |
+| An object made for its destructor | 279 | 271 |
+| One `defer()` | 436 | 398 |
+| One `defer()` with an argument | 692 | 662 |
+| Three `defer()` | 865 | 805 |
+
+So the first `defer()` of a call costs about 0.4 us, and each one after it
+about 0.2. A file, a lock or a query costs more than that, and a loop that
+runs a million times a second is no place for it. A function that defers
+nothing runs the code it ran before.
+
+**Compiling.** The 1,984 PHP files (8.1 MB) of a Symfony app's vendor
+folder, medians of 5 rounds: 546 ms before and 547 with the change, which is
+the noise. A file without the word `defer` is only searched for it, and 20 of
+these files have it.
+
+**Not built.** The object could be a class in C instead of PHP (candidate
+106): it would save three PHP calls for a `defer()`. Not measured.

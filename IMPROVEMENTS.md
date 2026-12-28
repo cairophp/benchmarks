@@ -5784,6 +5784,11 @@ which differs from run to run. The `WaitGroup` pays for another change that
 came with it: `wait()` asks after its wait whether a task of the request
 failed (cairophp/cairo#323).
 
+An `await()` that has to wait says what it waits for since a review of the
+change found that tasks which only wait for one another's end were never
+seen: 57 ns more (1,765 to 1,822 ns a task, the best of 7 rounds). One whose
+task is over costs the same.
+
 The check itself: 0.2 to 0.9 ms for a stuck request of a Symfony app that
 had rendered a page (1,500 to 4,200 values). A request that waits for
 another one on purpose is checked after 1 s, 2, 4 and then every 64 s.

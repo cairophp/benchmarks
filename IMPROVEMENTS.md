@@ -5702,3 +5702,53 @@ the free CPUs. `test/look_test.go` asks a server for 400 answers one after
 another and 400 at once, short ones and ones of 2 KiB and more, which Go
 is lent, while its threads are replaced every 60 requests, in the three
 modes, and a server built with Go's race detector passes it.
+
+## 83. What the race detector costs (`cairo serve --race`)
+
+**What.** Not a cut: a new tool for development and CI, and its price. With
+`--race` the server watches every use of a static property of the app's
+classes and logs two mistakes that requests of one thread make with them
+(cairophp/docs, `races.md`). It puts a handler of its own in front of PHP's
+for the 14 opcodes that use a static, and PHP's JIT refuses to run beside
+such handlers, so the JIT is off too. A server that is started without it
+registers none of them.
+
+**Options.** (a) Handlers for the opcodes: taken. Every use is seen, with
+its line. (b) Comparing the statics at each fiber switch: no line, and a
+read is not seen at all. (c) Rewriting the app's code as it is loaded: a
+parser for every PHP version.
+
+**Measured.** A Symfony 7.4 app (Twig, validator, serializer) on
+symfony-runtime in fiber mode, whose pages compute and wait for nothing,
+in a cloud VM with 4 CPUs, PHP 8.6.1, one binary. 7 rounds, the three
+servers in turn in each round, medians.
+
+| Page | Server | Requests/s | CPU a request |
+|---|---|---|---|
+| HTML | default | 13,179 | 259 µs |
+| HTML | JIT off | 11,046 | 313 µs |
+| HTML | `--race` | 10,081 | 346 µs |
+| JSON | default | 11,742 | 287 µs |
+| JSON | JIT off | 10,408 | 332 µs |
+| JSON | `--race` | 10,046 | 336 µs |
+
+So 17 to 34% more CPU than the default, of which the watching itself is 1
+to 11% and the rest is the JIT. The rounds of one server spread widely (at
+worst 312 to 389 µs), so the two numbers for the watching say "little" and
+not more. They are from the build before the last fix, which changed the
+first use of a class's statics on a thread and no later one.
+
+**False reports.** The same app with a wait in its controllers, 32
+connections for 36 s: 248,000 requests, none reported, memory between 116
+and 117 MB. With a race written into its controller, that race is reported
+with its three lines and the server ends with status 66.
+
+That is this app, and no proof for others. A review found correct code that
+was reported: a task that sets a static and uses it at each step (a locale,
+a tenant), with waits between the steps, also under a `Mutex`. That is fixed.
+What stays is a read, a wait and an assignment that has nothing to do with
+what was read: the detector cannot see what a value was made of. With the
+fix the Symfony app was asked 265,000 times at 16 connections, none was
+reported, and the CPU of a request was 345 µs before it and 345 after for
+the page, 358 and 375 for the API (the runs of one binary were up to 12%
+apart).

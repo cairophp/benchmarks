@@ -5411,3 +5411,71 @@ there already.
 as a named channel's is not: the docs say to give such a wait a timeout.
 The try and the release straight from C with no direct call (the lock in
 shared memory): the second option above.
+
+## 80. `offload()`: a thread looks for what the other PHP thread sends back (candidate 99)
+
+**What.** A job of `offload()` goes from its request thread straight to an
+offload thread, and its result straight back. Each of the two hand-overs
+woke a thread that had just gone to sleep: the request thread slept as soon
+as it had sent the job, and the offload thread as soon as it had sent the
+result. A PHP thread already looks at its inbox for 6 µs before it sleeps
+when it gave Go something (steps 32 and 33). It now does the same when it
+gave another PHP thread a job or a job's result, so two threads that pass
+short jobs back and forth stay awake for each other.
+
+A job's result comes when the job is done, not within the look, so a look
+for every hand-over would burn 6 µs before every sleep of a thread whose
+jobs are long (the prototype of the switch-cost study: jobs of 50 µs cost 5
+to 12% more CPU). So a look for another PHP thread that caught nothing
+leaves the next one out, then two, then four, up to 16, and a look that
+caught something looks again next time. A thread of long jobs so looks for
+one hand-over in 17.
+
+**Options.** (a) Look after every hand-over to a PHP thread: the least
+code, and the cost above for long jobs. (b) The back-off above: two bytes of
+the thread, no clock read, nothing added to a job. (c) Predict from how long
+jobs ran: the worker stamps the time it took a job, the result carries how
+long the job ran, the sender keeps a moving average and looks only while it
+is under half the look. Built and measured: it reads the clock twice a job
+and adds a field to every result, and it was slower than (b) on the short
+jobs it is for, because the average follows a change a few jobs late.
+(b) was taken.
+
+**Measured.** Cloud VM, 4 CPUs, PHP 8.6.1 native build, one request thread
+and one offload thread, the `/ops` page of the switch-cost kit, 3 rounds
+for each column (6 for the back-off); wall time and CPU time for a job, the
+range of the rounds, in ns.
+
+| Case | Before, wall | Before, CPU | Back-off, wall | Back-off, CPU | Job time, wall | Job time, CPU |
+|---|---|---|---|---|---|---|
+| `offload('strlen', 'x')`, one after the other | 26,142-26,644 | 26,094-26,685 | 2,670-3,526 | 4,805-5,942 | 3,763-4,389 | 6,677-7,511 |
+| the same from 64 fibers at once | 2,603-3,022 | 4,405-4,935 | 1,985-2,193 | 3,858-4,563 | 2,165-2,320 | 4,430-4,631 |
+| a job that computes 50 µs | 76,810-79,636 | 76,969-79,479 | 72,139-77,571 | 77,159-79,820 | 77,250-77,937 | 77,159-77,581 |
+| a job that computes 500 µs | 559,477-567,979 | 540,500-544,078 | 551,968-565,789 | 537,109-545,516 | 563,308-572,303 | 540,672-549,484 |
+
+The same under load: 2 request threads, `wrk` for 4 s, 2 rounds, a request
+that makes `n` short jobs one after the other.
+
+| Request | Connections | Before, req/s | Before, CPU µs/req | Back-off, req/s | Back-off, CPU µs/req | Job time, req/s | Job time, CPU µs/req |
+|---|---|---|---|---|---|---|---|
+| 1 job | 1 | 6,450-6,571 | 214.6-217.8 | 6,660-6,724 | 213.6-215.0 | not measured | not measured |
+| 1 job | 4 | 22,032-22,282 | 101.1-102.5 | 21,203-21,908 | 103.6-107.1 | not measured | not measured |
+| 1 job | 16 | 49,799-50,218 | 54.8-55.3 | 50,224-50,247 | 54.8 | not measured | not measured |
+| 10 jobs | 1 | 1,913-1,929 | 560.1-571.2 | 3,102-3,122 | 430.7-430.9 | 2,730-2,834 | 462.2-470.7 |
+| 10 jobs | 8 | 14,365-14,661 | 161.9-164.9 | 18,836-19,295 | 132.3-136.3 | 19,885-19,918 | 133.3-133.5 |
+
+Short jobs in a row are what gains: a job costs a tenth of the time and a
+fifth of the CPU, and a request of ten of them is answered 62% more often
+on one connection. A lone job in a request gains nothing, because its
+offload thread is asleep whatever the sender does, and loses nothing that
+the noise of this machine shows (at 4 connections one round had 1 to 5%
+more CPU). Jobs of 50 µs and 500 µs are within the rounds of each other.
+
+**How it is held.** The tests' binary counts the looks that were left out,
+that caught nothing and that caught something (`test/probe/look.go`):
+of 40 jobs of 2 ms most looks are left out, and for 2,000 short jobs no
+more than 16 are left out for each look that caught nothing, which holds on
+a debug build under the address sanitizer too, where no look catches.
+
+**Not built.** A request thread that looks for its own answer from Go
+(candidate 102) is its own step.

@@ -5582,3 +5582,123 @@ still written into the tables last.
   for the thread's life (a timer left behind names its wait by id), and a
   pointer in the place of the id would let a late wake-up write to a stack
   that is gone. Not built.
+
+## 82. A request that looks for its own answer (candidate 102)
+
+**What.** The answer of a request crosses three parties that sleep. The PHP
+thread queues it for Go and writes a descriptor. One goroutine, which
+waits on that descriptor in Go's poller, wakes, takes the queue and sends
+the answer to the channel of the request. The request's goroutine wakes
+from that channel. On a server with one request in flight every one of
+them is asleep when its turn comes, and a small page spent a third of its
+time there.
+
+The goroutine of a request now does not sleep at once. For up to 50 µs it
+has the place of the collecting goroutine: it reads where the queue begins
+straight from C's memory, hands on whatever is there by the same loop the
+collecting goroutine runs (its own answer, and any other message), and
+then gives the place back. No thread writes the descriptor meanwhile, so
+the collecting goroutine sleeps through it.
+
+Three rules keep it to where it pays:
+
+- Only the one call in flight looks: no other call on its thread, and none
+  on any other request thread.
+- Only while two CPUs are free beside the threads that run PHP: the
+  goroutine that looks keeps a CPU busy.
+- A look that caught nothing leaves the next one out, then 2, 4, up to 16.
+  A look that caught its answer starts again from none.
+
+A request that waited for a thread in C's queue never looks.
+
+**Options.** (a) As it was. (b) The look above, with the engine-wide rule:
+taken. (c) A look for every call that is alone on its thread, whatever the
+other threads hold: more answers at two connections, a worse tail at four.
+(d) (b), ending the look as soon as another call's answer was handed on:
+no gain. (e) `runtime.Gosched()` in the spin: no gain. (f) One cgo call for
+each turn of the spin, with no read of C's memory from Go: about 5% more
+CPU a request at four connections. (g) No rule about free CPUs: slower on
+a machine of two CPUs. (h) A look of 20 µs caught too few answers, and one
+of 100 µs no more than 50.
+
+**Measured.** Cloud VM, 4 CPUs, PHP 8.6.1 native build, wrk pinned to one
+CPU, medians of 4 rounds of 3 s. "Off" and "look" are ONE binary with a
+switch that only the measuring build has, because two builds of the same
+code differ by up to 6% here.
+
+A page that only prints, 4 CPUs, 2 PHP threads:
+
+| Connections | | Requests/s | Median | 99th pct | CPU a request | Thread sleeps a request |
+|---|---|---|---|---|---|---|
+| 1 | off | 9,956 | 94 µs | 198 µs | 146.9 µs | 7.35 |
+| 1 | look | 14,611 | 64 µs | 156 µs | 106.0 µs | 4.58 |
+| 2 | off | 18,724 | 102 µs | 229 µs | 97.3 µs | 3.92 |
+| 2 | look | 21,216 | 85 µs | 276 µs | 87.9 µs | 2.92 |
+| 4 | off | 31,278 | 121 µs | 318 µs | 71.0 µs | 2.48 |
+| 4 | look | 32,716 | 114 µs | 323 µs | 69.7 µs | 2.30 |
+| 16 | off | 75,242 | 190 µs | 774 µs | 37.8 µs | 0.61 |
+| 16 | look | 74,860 | 194 µs | 694 µs | 37.7 µs | 0.67 |
+
+A page of about 200 µs of PHP (tasks and a channel), same server:
+
+| Connections | | Requests/s | Median | CPU a request |
+|---|---|---|---|---|
+| 1 | off | 2,352 | 402 µs | 475.5 µs |
+| 1 | look | 2,414 | 393 µs | 471.9 µs |
+| 4 | off | 8,532 | 464 µs | 285.7 µs |
+| 4 | look | 8,640 | 456 µs | 285.6 µs |
+| 16 | off | 8,386 | 1.91 ms | 286.0 µs |
+| 16 | look | 8,340 | 1.93 ms | 291.1 µs |
+
+Smaller and larger servers, the page that only prints:
+
+| Server | Connections | | Requests/s | Median | 99th pct | CPU a request |
+|---|---|---|---|---|---|---|
+| 2 CPUs, 2 threads | 1 | off | 11,235 | 86 µs | 158 µs | 110.7 µs |
+| 2 CPUs, 2 threads | 1 | look | 11,288 | 86 µs | 154 µs | 110.8 µs |
+| 2 CPUs, 2 threads | 4 | off | 30,975 | 123 µs | 568 µs | 56.2 µs |
+| 2 CPUs, 2 threads | 4 | look | 31,144 | 122 µs | 452 µs | 55.5 µs |
+| 1 CPU, 1 thread | 1 | off | 14,994 | 65 µs | 628 µs | 57.9 µs |
+| 1 CPU, 1 thread | 1 | look | 14,563 | 68 µs | 710 µs | 60.7 µs |
+| 4 CPUs, 4 threads | 1 | off | 10,427 | 92 µs | 159 µs | 141.8 µs |
+| 4 CPUs, 4 threads | 1 | look | 15,142 | 62 µs | 128 µs | 101.6 µs |
+| 4 CPUs, 4 threads | 4 | off | 33,368 | 114 µs | 254 µs | 69.3 µs |
+| 4 CPUs, 4 threads | 4 | look | 32,396 | 114 µs | 324 µs | 72.0 µs |
+| 4 CPUs, 4 threads | 16 | off | 74,038 | 192 µs | 766 µs | 40.6 µs |
+| 4 CPUs, 4 threads | 16 | look | 72,002 | 198 µs | 750 µs | 41.8 µs |
+
+On one and two CPUs the rule about free CPUs lets nothing look, so the two
+columns are the same code path and their difference is the noise of this
+machine (3% on one CPU). With 4 threads at 4 and 16 connections the rounds
+of one column spread wider than the columns differ (16 connections: 68,799
+to 77,294 with the look, 72,254 to 74,700 without).
+
+**What it costs.** The tail at a few connections. A request that is alone
+for a moment looks, another request comes in during the look, and its
+answer is handed on by a goroutine that then goes on looking. At two
+connections the 99th percentile was 229 µs without the look and 276 with
+it, and with 4 threads at four connections 254 and 324, for the same or
+more answers a second.
+
+**The rules, measured.** Same server (4 CPUs, 2 threads), the page that
+only prints:
+
+| Rule | 2 connections, requests/s | 4 connections, 99th pct |
+|---|---|---|
+| No look | 19,692 | 261 µs |
+| (c) every call alone on its thread | 22,020 | 356 µs |
+| (b) the one call in flight | 21,340 | 308 µs |
+
+(d) against (b), 6 rounds: two connections 20,851 against 21,431 requests a
+second, four connections 32,946 against 32,166 (no look: 18,939 and
+32,250).
+
+(g), 2 CPUs with 2 PHP threads, one connection, 6 rounds: 11,037 requests a
+second on the build before this step, 10,926 with the look switched off,
+10,827 with the rule and 10,191 without it.
+
+**Tests.** `internal/core/look_test.go` has the back-off and the rule of
+the free CPUs. `test/look_test.go` asks a server for 400 answers one after
+another and 400 at once, short ones and ones of 2 KiB and more, which Go
+is lent, while its threads are replaced every 60 requests, in the three
+modes, and a server built with Go's race detector passes it.

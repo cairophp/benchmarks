@@ -5263,7 +5263,7 @@ copy. Each call is one small step in Go, so what it costs is the way
 there. The first build went through `Go::callNow()`, the way every
 operation of Cairo's PHP takes: a PHP array for the arguments, its
 encoding, the op registry, an answer decoded into a PHP value. The second
-is two C functions of their own (`cairo_atomic()`, `cairo_shared_map()`):
+is two C functions of their own (`cairo_atomic()`, `cairo_shared()`):
 an atomic's integers cross as they are, and a map's key and values as
 the bytes of each, one behind the other in one buffer, with the answer
 written into room on the caller's stack.
@@ -5301,3 +5301,50 @@ An atomic is now at the floor this log has for a call into Go (95 to
 stored it (a second `load()` of the same bytes would skip
 `unserialize()`): only worth it for a page that reads one large value
 many times. Channels and locks by a name: the next steps.
+
+## 78. `Channel::named()`: a channel that every PHP thread shares
+
+**What.** `Channel::named('jobs', 64)` is the same channel for every PHP
+thread of a server: a channel of Go's (`chan []byte` of that capacity),
+so the order, the meeting of a sender and a receiver with no capacity and
+who is woken are Go's own. A step that can go at once (a value that is
+there, a place that is free, the other side waiting in Go) is the direct
+call of step 77. Only a step that has to wait is a Go operation, so the
+wait is its fiber's and ends with its context.
+
+**Options.** A queue of our own in Go under a mutex, with a list of the
+waits: more code for what Go's channel already does, and its fairness
+would be ours to get right. Every step as an operation: 380 ns and up for
+a step that never waits. The waiting operations registered as fiber
+operations as well as plain ones: a plain operation's result is dropped
+when its context has ended, and a value that the operation took off the
+channel in that moment would be lost (the test takes 300 jobs with waits
+of 2 ms and wants every one once). The try steps straight from C, with no
+PHP function between (candidate 105): about 90 of the 310 ns of a step
+for a scalar; not built, the PHP function is where a value that is no
+scalar is serialized.
+
+**Measured.** Cloud VM, 4 CPUs, PHP 8.6.1, a script of `cairo php`, the
+best of seven rounds.
+
+| Pair | A thread's own channel | A named channel |
+|---|---:|---:|
+| `send()` + `recv()` with room, an integer | 48 ns | 565 to 625 ns |
+| `send()` + `recv()` with room, a small array | 51 ns | 1,120 to 1,380 ns |
+| `trySend()` + `tryRecv()` | 123 ns | 690 to 800 ns |
+| A round trip between two tasks, no capacity | 394 ns | 21,100 to 25,900 ns |
+
+The ranges are three runs of the script on a machine whose runs differ.
+A step with room is 280 to 310 ns: the direct call into Go (about 100 ns)
+and the one PHP function that C calls for every method of a shared
+channel. The last line is two tasks of ONE thread that hand a value back
+and forth through Go: each side is asleep when the other answers, so each
+hand-over pays the wake-up of a thread, which is this log's 12 to 13 µs.
+Between two threads that are both at work the same hand-over finds its
+thread awake. A channel between the tasks of one thread stays the one
+made with `new`: a name is for what crosses threads.
+
+**Not built.** Candidate 105 above. A wait on a named channel is not
+ended by a task's failure (`Context::fail()` ends what is parked on the
+thread, and an operation in Go runs to its end): the docs say to give
+such a wait a timeout.

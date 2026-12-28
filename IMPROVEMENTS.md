@@ -5252,3 +5252,230 @@ context (35 in the hook itself).
 **Not done, named for later.** Locks, maps and counters that all threads
 share, by a name: the next step, where the cost that counts is the copy
 of a value between threads.
+
+## 77. `Cairo\Sync\Atomic` and `Cairo\Sync\Map`: shared values without an operation (candidate 104)
+
+**What.** The first two things that every PHP thread of a server shares
+by a name: an integer (`Atomic::named('hits')`, on Go's `atomic.Int64`)
+and a map (`Map::named('rates')`, on Go's `sync.Map`). A PHP thread has
+its own memory, so what is shared lives in Go, and a value crosses as a
+copy. Each call is one small step in Go, so what it costs is the way
+there. The first build went through `Go::callNow()`, the way every
+operation of Cairo's PHP takes: a PHP array for the arguments, its
+encoding, the op registry, an answer decoded into a PHP value. The second
+is two C functions of their own (`cairo_atomic()`, `cairo_shared()`):
+an atomic's integers cross as they are, and a map's key and values as
+the bytes of each, one behind the other in one buffer, with the answer
+written into room on the caller's stack.
+
+**Options.** Shared memory and atomics by hand in C: about 20 ns an
+operation, and a map, its memory and its locks of our own to keep right;
+Mohamed's decision is Go for what is shared and C for a thread's own
+locks. Go's `sync.Map` against a map of our own under a `RWMutex`: the
+standard type, made for keys that are written once and read by many,
+which is what a shared cache is. Values kept as their bytes against
+decoded Go values: Go never reads a value, so the bytes are compared and
+handed back as they came. `serialize()` against JSON for what is no
+scalar: an object stays an object and an array keeps its keys' types.
+
+**Measured.** Cloud VM, 4 CPUs, PHP 8.6.1, a script of `cairo php`, the
+best of seven rounds of 200,000 calls; an empty closure call is 12 ns of
+each number.
+
+| Call | Through `Go::callNow()` | Direct |
+|---|---:|---:|
+| `Atomic::load()` | 380 ns | 92 ns |
+| `Atomic::add()` | 423 ns | 105 ns |
+| `Atomic::named()` + `add()` | 448 ns | 126 ns |
+| `Map::load()`, an integer | 725 ns | 217 ns |
+| `Map::store()`, an integer | 986 ns | 352 ns |
+| `Map::load()`, a small array | 1,093 ns | 563 ns |
+| `Map::store()`, a small array | 1,342 ns | 731 ns |
+| `Map::compareAndSwap()` | 900 ns | 317 ns |
+
+An atomic is now at the floor this log has for a call into Go (95 to
+115 ns, step 37). A map's array pays PHP's `serialize()` and
+`unserialize()` on top, about 350 ns of the 563 and 731.
+
+**Not done, named for later.** A value kept decoded for the thread that
+stored it (a second `load()` of the same bytes would skip
+`unserialize()`): only worth it for a page that reads one large value
+many times. Channels and locks by a name: the next steps.
+
+## 78. `Channel::named()`: a channel that every PHP thread shares
+
+**What.** `Channel::named('jobs', 64)` is the same channel for every PHP
+thread of a server: a channel of Go's (`chan []byte` of that capacity),
+so the order, the meeting of a sender and a receiver with no capacity and
+who is woken are Go's own. A step that can go at once (a value that is
+there, a place that is free, the other side waiting in Go) is the direct
+call of step 77. Only a step that has to wait is a Go operation, so the
+wait is its fiber's and ends with its context.
+
+**Options.** A queue of our own in Go under a mutex, with a list of the
+waits: more code for what Go's channel already does, and its fairness
+would be ours to get right. Every step as an operation: 380 ns and up for
+a step that never waits. The waiting operations registered as fiber
+operations as well as plain ones: a plain operation's result is dropped
+when its context has ended, and a value that the operation took off the
+channel in that moment would be lost (the test takes 300 jobs with waits
+of 2 ms and wants every one once). The try steps straight from C, with no
+PHP function between (candidate 105): about 90 of the 310 ns of a step
+for a scalar; not built, the PHP function is where a value that is no
+scalar is serialized.
+
+**Measured.** Cloud VM, 4 CPUs, PHP 8.6.1, a script of `cairo php`, the
+best of seven rounds.
+
+| Pair | A thread's own channel | A named channel |
+|---|---:|---:|
+| `send()` + `recv()` with room, an integer | 48 ns | 565 to 625 ns |
+| `send()` + `recv()` with room, a small array | 51 ns | 1,120 to 1,380 ns |
+| `trySend()` + `tryRecv()` | 123 ns | 690 to 800 ns |
+| A round trip between two tasks, no capacity | 394 ns | 21,100 to 25,900 ns |
+
+The ranges are three runs of the script on a machine whose runs differ.
+A step with room is 280 to 310 ns: the direct call into Go (about 100 ns)
+and the one PHP function that C calls for every method of a shared
+channel. The last line is two tasks of ONE thread that hand a value back
+and forth through Go: each side is asleep when the other answers, so each
+hand-over pays the wake-up of a thread, which is this log's 12 to 13 µs.
+Between two threads that are both at work the same hand-over finds its
+thread awake. A channel between the tasks of one thread stays the one
+made with `new`: a name is for what crosses threads.
+
+**Not built.** Candidate 105 above. A wait on a named channel is not
+ended by a task's failure (`Context::fail()` ends what is parked on the
+thread, and an operation in Go runs to its end): the docs say to give
+such a wait a timeout.
+
+## 79. Named locks, `Once::value()` and an `Atomic` of a float or a bool
+
+**What.** `Mutex::named()`, `Semaphore::named()` and `Once::named()` are
+one for every PHP thread of a server. Go has the permits and the line of
+those that wait, the longest wait first. C keeps what it keeps for a
+thread's own lock, which task of the thread holds how many, so `with()`,
+the give-back of a task that ends and the order of a release are the code
+of step 76, which then tells Go. A step that can go at once is one direct
+call into Go, and only a wait is a Go operation. `Once::value()` returns
+what its function returned, and a named one keeps that value in Go for
+every thread. An `Atomic` holds an int, a float or a bool: its 64 bits
+are the int, the float's own bits, or 1 and 0.
+
+**Options.** The holds in Go as well, by task: a call into Go for every
+question that C answers from a list today (whose is it, what does a task
+still hold as it ends), and Go's rule that anybody may unlock would then
+hold across threads; not taken, and a named lock is released on the
+thread that took it. The whole lock in shared memory with atomics in C
+(about 20 ns a step): the line of waits, its order and the release of a
+request that died would be code of our own. A holder for each task
+instead of each PHP request: more numbers drawn, and nothing gained,
+because C already knows the task. The holders under a mutex: every step
+of every thread took it; they are a `sync.Map`, read with no lock. A
+table of atomics for each type: three name spaces for one class; the kind
+goes with the step instead, and Go refuses a step of another kind.
+
+**Measured.** Cloud VM, 4 CPUs, PHP 8.6.1, a script of `cairo php`,
+several runs of 200,000 calls each; every line includes the call of the
+closure that the loop makes (about 11 ns).
+
+| Step | A thread's own | Named |
+|---|---:|---:|
+| `Mutex` `lock()` + `unlock()` | 41 to 52 ns | 280 to 370 ns |
+| `Mutex` `with(fn)` | 62 to 99 ns | 335 to 390 ns |
+| `Semaphore` `acquire()` + `release()` | 44 to 70 ns | 300 to 334 ns |
+| `tryLock()` + `unlock()` | | 290 to 330 ns |
+| `Once::value()` after the first call | 46 to 52 ns | 46 to 48 ns |
+| A lock handed between two tasks of one thread | 750 to 950 ns | 12,200 to 16,000 ns |
+
+| `Atomic` | int | float | bool |
+|---|---:|---:|---:|
+| `load()` | 104 to 116 ns | 97 to 108 ns | 103 to 109 ns |
+| `add()` | 102 to 110 ns | 109 ns | |
+| `swap()` | | | 110 to 127 ns |
+
+The ranges are the runs of the script on a machine whose runs differ. A
+named pair is two direct calls into Go (about 100 ns each) and C's own
+list of who holds what. A named `Once` costs what a thread's own costs
+once the thread has read the value, because each thread keeps its copy.
+The last line of the first table is two tasks of ONE thread that take a
+lock in turns with nothing else to run: each hand-over is a Go operation
+and the wake-up of a thread that went to sleep, this log's 12 to 13 µs.
+Two threads that are both at work find each other awake. A lock between
+the tasks of one thread stays the one made with `new`: a name is for a
+rule that is the server's. An `Atomic` costs the same for the three
+types: the type is checked in C and the kind in Go, on values that are
+there already.
+
+**Not built.** A wait for a named lock is not ended by a task's failure,
+as a named channel's is not: the docs say to give such a wait a timeout.
+The try and the release straight from C with no direct call (the lock in
+shared memory): the second option above.
+
+## 80. `offload()`: a thread looks for what the other PHP thread sends back (candidate 99)
+
+**What.** A job of `offload()` goes from its request thread straight to an
+offload thread, and its result straight back. Each of the two hand-overs
+woke a thread that had just gone to sleep: the request thread slept as soon
+as it had sent the job, and the offload thread as soon as it had sent the
+result. A PHP thread already looks at its inbox for 6 µs before it sleeps
+when it gave Go something (steps 32 and 33). It now does the same when it
+gave another PHP thread a job or a job's result, so two threads that pass
+short jobs back and forth stay awake for each other.
+
+A job's result comes when the job is done, not within the look, so a look
+for every hand-over would burn 6 µs before every sleep of a thread whose
+jobs are long (the prototype of the switch-cost study: jobs of 50 µs cost 5
+to 12% more CPU). So a look for another PHP thread that caught nothing
+leaves the next one out, then two, then four, up to 16, and a look that
+caught something looks again next time. A thread of long jobs so looks for
+one hand-over in 17.
+
+**Options.** (a) Look after every hand-over to a PHP thread: the least
+code, and the cost above for long jobs. (b) The back-off above: two bytes of
+the thread, no clock read, nothing added to a job. (c) Predict from how long
+jobs ran: the worker stamps the time it took a job, the result carries how
+long the job ran, the sender keeps a moving average and looks only while it
+is under half the look. Built and measured: it reads the clock twice a job
+and adds a field to every result, and it was slower than (b) on the short
+jobs it is for, because the average follows a change a few jobs late.
+(b) was taken.
+
+**Measured.** Cloud VM, 4 CPUs, PHP 8.6.1 native build, one request thread
+and one offload thread, the `/ops` page of the switch-cost kit, 3 rounds
+for each column (6 for the back-off); wall time and CPU time for a job, the
+range of the rounds, in ns.
+
+| Case | Before, wall | Before, CPU | Back-off, wall | Back-off, CPU | Job time, wall | Job time, CPU |
+|---|---|---|---|---|---|---|
+| `offload('strlen', 'x')`, one after the other | 26,142-26,644 | 26,094-26,685 | 2,670-3,526 | 4,805-5,942 | 3,763-4,389 | 6,677-7,511 |
+| the same from 64 fibers at once | 2,603-3,022 | 4,405-4,935 | 1,985-2,193 | 3,858-4,563 | 2,165-2,320 | 4,430-4,631 |
+| a job that computes 50 µs | 76,810-79,636 | 76,969-79,479 | 72,139-77,571 | 77,159-79,820 | 77,250-77,937 | 77,159-77,581 |
+| a job that computes 500 µs | 559,477-567,979 | 540,500-544,078 | 551,968-565,789 | 537,109-545,516 | 563,308-572,303 | 540,672-549,484 |
+
+The same under load: 2 request threads, `wrk` for 4 s, 2 rounds, a request
+that makes `n` short jobs one after the other.
+
+| Request | Connections | Before, req/s | Before, CPU µs/req | Back-off, req/s | Back-off, CPU µs/req | Job time, req/s | Job time, CPU µs/req |
+|---|---|---|---|---|---|---|---|
+| 1 job | 1 | 6,450-6,571 | 214.6-217.8 | 6,660-6,724 | 213.6-215.0 | not measured | not measured |
+| 1 job | 4 | 22,032-22,282 | 101.1-102.5 | 21,203-21,908 | 103.6-107.1 | not measured | not measured |
+| 1 job | 16 | 49,799-50,218 | 54.8-55.3 | 50,224-50,247 | 54.8 | not measured | not measured |
+| 10 jobs | 1 | 1,913-1,929 | 560.1-571.2 | 3,102-3,122 | 430.7-430.9 | 2,730-2,834 | 462.2-470.7 |
+| 10 jobs | 8 | 14,365-14,661 | 161.9-164.9 | 18,836-19,295 | 132.3-136.3 | 19,885-19,918 | 133.3-133.5 |
+
+Short jobs in a row are what gains: a job costs a tenth of the time and a
+fifth of the CPU, and a request of ten of them is answered 62% more often
+on one connection. A lone job in a request gains nothing, because its
+offload thread is asleep whatever the sender does, and loses nothing that
+the noise of this machine shows (at 4 connections one round had 1 to 5%
+more CPU). Jobs of 50 µs and 500 µs are within the rounds of each other.
+
+**How it is held.** The tests' binary counts the looks that were left out,
+that caught nothing and that caught something (`test/probe/look.go`):
+of 40 jobs of 2 ms most looks are left out, and for 2,000 short jobs no
+more than 16 are left out for each look that caught nothing, which holds on
+a debug build under the address sanitizer too, where no look catches.
+
+**Not built.** A request thread that looks for its own answer from Go
+(candidate 102) is its own step.

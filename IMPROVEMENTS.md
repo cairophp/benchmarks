@@ -5743,6 +5743,16 @@ connections for 36 s: 248,000 requests, none reported, memory between 116
 and 117 MB. With a race written into its controller, that race is reported
 with its three lines and the server ends with status 66.
 
+That is this app, and no proof for others. A review found correct code that
+was reported: a task that sets a static and uses it at each step (a locale,
+a tenant), with waits between the steps, also under a `Mutex`. That is fixed.
+What stays is a read, a wait and an assignment that has nothing to do with
+what was read: the detector cannot see what a value was made of. With the
+fix the Symfony app was asked 265,000 times at 16 connections, none was
+reported, and the CPU of a request was 345 µs before it and 345 after for
+the page, 358 and 375 for the API (the runs of one binary were up to 12%
+apart).
+
 ## 84. What it costs to see that a request is stuck
 
 **What.** Not a cut: a request whose tasks all wait for one another is now
@@ -5773,6 +5783,11 @@ Of the channel's 104 about 18 are this change and the rest is Go's runtime,
 which differs from run to run. The `WaitGroup` pays for another change that
 came with it: `wait()` asks after its wait whether a task of the request
 failed (cairophp/cairo#323).
+
+An `await()` that has to wait says what it waits for since a review of the
+change found that tasks which only wait for one another's end were never
+seen: 57 ns more (1,765 to 1,822 ns a task, the best of 7 rounds). One whose
+task is over costs the same.
 
 The check itself: 0.2 to 0.9 ms for a stuck request of a Symfony app that
 had rendered a page (1,500 to 4,200 values). A request that waits for
@@ -5812,6 +5827,13 @@ other order, a page took 574 us and not 617, the API 631 and not 642
 requests, 13.9 million uses of a property, none reported, memory flat at
 105 MB. An app on Slim with PHP-DI, Twig and Monolog, and one Symfony kernel
 that all requests share: only the mistakes that were planted are reported.
+
+Those are the apps that were measured. A review found correct code that was
+reported here too, a service that sets what it uses at each step (step 83),
+and it is fixed: 184,000 requests of the Symfony app then, none reported. The
+fix adds nothing that shows: the page 577 us before it and 573 after, the API
+607 and 602 (means of 3 rounds, on a day when the machine was slower than in
+the table).
 
 ## 86. What `defer()` costs
 

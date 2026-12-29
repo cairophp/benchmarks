@@ -5876,7 +5876,8 @@ for it, and 20 of these files have it.
 
 **What.** `Mutex::named()` (step 79) fell apart as soon as two PHP threads
 wanted one lock at the same time: a page that takes it 200 times was
-answered 69 times a second on two threads, and 12,500 times on one.
+answered 81 times a second on two threads, and 11,700 times on one (medians
+of 3 rounds of the same run).
 `Semaphore::named()` and `Once::named()` are the same code.
 
 **Why.** A lock convoy. Every wait had a place of its own in one line in Go,
@@ -5929,7 +5930,8 @@ in turns. Requests a second, and the 99th percentile.
 | 200 locks | 90 (735 ms) | 9,199 (35 ms) | 62 (521 ms) | 3,221 (60 ms) |
 | 40 us of PHP in the lock | 6,007 (14 ms) | 11,963 (19 ms) | 1,966 (37 ms) | 3,179 (55 ms) |
 
-On one thread nothing changed, and a lock that is free costs the same (about
+On one thread nothing changed (200 locks 11,655 requests a second before and
+12,253 after, one lock 45,651 and 45,536), and a lock that is free costs the same (about
 0.27 us for lock and unlock on that day, before and after). Two tasks of one
 thread that take a named lock in turns: 6.6 us a hand-over to 1.8 (a lock made
 with `new`: 0.95).

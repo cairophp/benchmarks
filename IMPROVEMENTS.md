@@ -5871,3 +5871,75 @@ for it, and 20 of these files have it.
 
 **Not built.** The object could be a class in C instead of PHP (candidate
 106): it would save three PHP calls for a `defer()`. Not measured.
+
+## 87. A named lock that two threads want: one place in line for a thread, and a free lock is nobody's
+
+**What.** `Mutex::named()` (step 79) fell apart as soon as two PHP threads
+wanted one lock at the same time: a page that takes it 200 times was
+answered 69 times a second on two threads, and 12,500 times on one.
+`Semaphore::named()` and `Once::named()` are the same code.
+
+**Why.** A lock convoy. Every wait had a place of its own in one line in Go,
+and a release gave the lock to the first of them, whose thread slept or was
+busy with something else. Counters in Go showed the lock held by nobody who
+ran for 35 to 78 us at each hand-over; whoever asked meanwhile joined the
+line, so it never ended: of 64 requests 61 to 63 stood in it all the time.
+46 to 79% of the hand-overs went to a task of the thread that had just
+released the lock, and went through a goroutine and the thread's inbox all
+the same.
+
+**The change.** A thread has one place in Go's line, and its tasks wait on the
+thread, in C, in the order they came. Permits that were released are nobody's
+until somebody takes them: the thread that released them goes on and may take
+them again, and the thread that is called takes them when it comes. A thread
+that came for nothing after 1 ms in the line has them kept for it, which is
+the rule of Go's own `Mutex`. So the order is strict among the waits of one
+thread, and between threads nobody is passed for much longer than that.
+
+**Options.** Go's rule alone, with a place for each wait: measured before this
+step, and it changed nothing, because the first in line had always waited for
+more than 1 ms. One place for a thread, with a release that gives the lock to
+the thread's next task at once: 200 locks 3,418 requests a second, where the
+fix had 10,151 in the same runs, because each lock was then a fiber switch.
+The time that others may pass a thread: 0, 0.1, 1 and 10 ms are the same on
+four of five pages, and with 40 us of PHP in the lock 0 is 8% slower than
+1 ms (6 rounds).
+
+**Measured.** Cloud VM with 4 CPUs, server on 2 and wrk on the other 2, PHP
+8.6.1, JIT off, 64 connections, medians of 3 rounds of 2 s, the two binaries
+in turns. Requests a second, and the 99th percentile.
+
+| Fiber mode, 2 threads | Before | After |
+|---|---:|---:|
+| No lock | 40,859 (4.0 ms) | 41,602 (3.9 ms) |
+| 1 lock | 11,230 (8.3 ms) | 40,310 (4.1 ms) |
+| 10 locks | 1,692 (43 ms) | 36,507 (4.6 ms) |
+| 200 locks | 69 (724 ms) | 9,656 (30 ms) |
+| 40 us of PHP in the lock | 7,680 (27 ms) | 13,698 (12 ms) |
+| A short lock, then 2 ms of PHP | 697 (125 ms) | 785 (97 ms) |
+| 1 ms of sleep in the lock | 792 (97 ms) | 846 (85 ms) |
+| `Semaphore` of 8, 1 ms of sleep in it | 6,410 (13 ms) | 6,793 (20 ms) |
+| `Semaphore` of 2, short | 41,227 (4.8 ms) | 40,751 (4.7 ms) |
+
+| 16 threads | Isolated, before | Isolated, after | Classic, before | Classic, after |
+|---|---:|---:|---:|---:|
+| No lock | 22,578 (6 ms) | 21,929 (6 ms) | 4,796 (26 ms) | 4,766 (26 ms) |
+| 1 lock | 7,577 (11 ms) | 21,352 (6 ms) | 2,487 (31 ms) | 4,902 (51 ms) |
+| 10 locks | 1,212 (56 ms) | 18,233 (7 ms) | 843 (86 ms) | 4,843 (51 ms) |
+| 200 locks | 90 (735 ms) | 9,199 (35 ms) | 62 (521 ms) | 3,221 (60 ms) |
+| 40 us of PHP in the lock | 6,007 (14 ms) | 11,963 (19 ms) | 1,966 (37 ms) | 3,179 (55 ms) |
+
+On one thread nothing changed, and a lock that is free costs the same (about
+0.27 us for lock and unlock on that day, before and after). Two tasks of one
+thread that take a named lock in turns: 6.6 us a hand-over to 1.8 (a lock made
+with `new`: 0.95).
+
+**What it costs.** The slowest requests of some pages are slower, although
+the page as a whole is faster: classic mode with one lock (99th percentile 31
+to 51 ms), 40 us of PHP in the lock in isolated and classic mode, and the
+semaphore of 8. The order between threads is no longer strict.
+
+**What stays.** A lock lets one in at a time: what waits 1 ms in it is done at
+most 1,000 times a second. A counter is an `Atomic`, not a number behind a
+`Mutex`. A task that fails now ends its request's wait for a named lock, which
+step 79 had left out.

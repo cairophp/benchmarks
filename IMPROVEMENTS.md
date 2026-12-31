@@ -5945,3 +5945,55 @@ semaphore of 8. The order between threads is no longer strict.
 most 1,000 times a second. A counter is an `Atomic`, not a number behind a
 `Mutex`. A task that fails now ends its request's wait for a named lock, which
 step 79 had left out.
+
+## 88. A request's superglobals, built where its code first uses one
+
+**What.** From Cairo 0.21.0 on a request in fiber mode has `$_GET`, `$_POST`,
+`$_COOKIE`, `$_SERVER`, `$_FILES` and `$_REQUEST` of its own. Every request
+paid for them, also one whose handler reads only the `Request`: it was the
+largest part found of what the light pages lost against 0.20.0 (plain hello
+13% of its requests a second, released binaries). Now a request begins with
+its event alone, and the six arrays are built where its code first uses one
+(cairophp/cairo#369).
+
+**How.** PHP has no hook for the first use, because compiled code reads a
+superglobal straight from the table of globals. So the compiler writes
+`$_GET` as `$GLOBALS[\cairo_superglobal('_GET')]`, which has the same opcode
+and one call of an internal function in front.
+
+**Options.** A note per thread that some code names a superglobal does
+nothing for frameworks, which all do. An observer of each function costs
+every call. Handlers for the opcodes turn the JIT off. Arrays that are only
+cheaper to make are still made for a request that reads none.
+
+**Measured.** Cloud VM with 4 CPUs, server on 2 and wrk on the other 2, 2 PHP
+threads, one PHP 8.6.1 for all three builds, no compiler profile, all servers
+up at once and loaded for 1 s in turn, 16 or 24 paired rounds. CPU for a
+request, with the 95% interval of the difference in brackets, and requests a
+second, against the version before.
+
+| Page | CPU before | Difference | Requests a second | 0.20.0 against before |
+|---|---:|---:|---:|---:|
+| Plain hello | 26.8 us | -1.7 us [-1.9, -1.7] | +7.7% | +13.7% |
+| Plain MySQL | 43.1 us | -4.2 us [-4.6, -3.8] | +12.6% | +19.2% |
+| Symfony hello | 85.2 us | -5.4 us [-7.3, -3.2] | +7.4% | +11.3% |
+| Symfony posts | 242 us | -5.7 us [-7.3, -3.6] | +2.3% | +5.0% |
+| Laravel hello | 580 us | -1.0 us [-5.2, +5.4] | +0.2% | left out |
+| Laravel users | 1,314 us | +8.0 us [-5.3, +21.1] | -0.7% | +1.5% |
+
+So about half to two thirds of the loss is back. The 0.20.0 built for this
+was 18% slower than the version before on Laravel hello, where the released
+binaries were level, so its number is left out.
+
+A handler that reads `$_GET` costs the same as before: +0.3 us of 30 in fiber
+mode, -0.5 of 32 in isolated and +2.9 of 470 in classic, all inside the noise
+of 8 rounds.
+
+**Compiling.** The compiler looks through each file for the six names. The
+2,854 PHP files (13.4 MB) of a Symfony app's vendor folder, medians of 12
+rounds in turns: 627 ms before and 638 with the change, once for a start of
+the server.
+
+**Left.** A plain hello is still 1.4 us from 0.20.0 in these builds. Part of
+it is what every request of fiber mode has for PHP's own way to answer (its
+headers, its status, the page that `echo` writes). Not split further.

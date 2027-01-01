@@ -5997,3 +5997,40 @@ the server.
 **Left.** A plain hello is still 1.4 us from 0.20.0 in these builds. Part of
 it is what every request of fiber mode has for PHP's own way to answer (its
 headers, its status, the page that `echo` writes). Not split further.
+
+## 89. A request in fiber mode costs what it cost in 0.20.0 again
+
+**What.** After step 88 main was still behind 0.20.0 on light pages. This
+counts a request's instructions on the PHP thread, function by function, on
+both versions, and takes off what 0.21.0 added (cairophp/cairo#373).
+
+**How.** A single-stepper (ptrace) ran one PHP thread of a server under load
+and counted each function's instructions for a request. Plain hello: 31,010
+in 0.20.0, 37,212 on main, 23,108 now. Plain MySQL: 44,602 in 0.20.0 and
+40,706 now.
+
+- The headers cross as one packed string, read where code asks for one. An
+  array of arrays was made of them for every request.
+- No closure around a handler, fewer PHP calls around it, and the kept state
+  of the request that ended is the next one's.
+- The memory limit of a request is PHP's to hear only when it changed.
+- The keys of an event are strings that PHP keeps.
+- SQLite is on the default non-blocking list, and PDO's methods belong to
+  every driver, so each PDO call of a MySQL page compared class and driver
+  names: about 1,500 instructions a request. The last driver is remembered.
+
+**Measured against 0.20.0** (cloud VM with 4 CPUs, server on 2 and wrk on the other 2, 2 PHP threads, a browser's headers, one PHP 8.6.1 for all builds and no compiler profile, all servers up at once and loaded for 1 s in turn). CPU for a request with its 95% interval, and requests a second:
+
+| Page | main | this |
+|---|---|---|
+| Plain hello | +1.3 us [+0.6, +2.0], -0.9% | -0.7 us [-1.1, -0.3], +0.7% |
+| Plain MySQL | +3.4 us [+2.6, +4.1], -5.1% | +0.0 us [-0.6, +0.6], +0.7% |
+| Symfony hello | -1.2 us [-5.8, +3.4], +1.9% | -8.5 us [-9.3, -7.8], +7.6% |
+| Symfony posts | +33 us [+4, +63], -4.4% | -14 us [-37, +9], +2.3% |
+
+Laravel is level. One start of a server can differ from the next by more than 25% there, so a second copy of 0.20.0 ran beside the first. Laravel users over 8 starts: this -1.7%, the second copy of 0.20.0 -2.1%. Laravel hello over 6 starts, each against this build: 0.20.0 +3.8%, its second copy +0.4%. With the JIT off (4 starts) this build is +2.2% on hello and +6.8% on users, inside the noise.
+
+**Left.** Fewer instructions than 0.20.0 and about the same CPU on the plain
+pages: most of a light request is the kernel's network code and Go's HTTP
+server, which this does not touch. PHP with the release's compiler profile
+was not measured here.
